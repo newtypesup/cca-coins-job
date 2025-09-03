@@ -260,7 +260,6 @@ if __name__ == "__main__":
 #   --image gcr.io/cca-project-470916/coins-job:latest \
 #   --region=asia-northeast3
 
-
 # # 1. Job 실행
 # gcloud run jobs execute coins-job --region=asia-northeast3
 
@@ -320,7 +319,7 @@ if __name__ == "__main__":
 #       thresholdValue: 0
 #       duration: 300s
 #       trigger:
-#         count: 1
+#       count: 1
 
 
 # feat: 암호화폐 데이터 수집 시스템 초기 구현
