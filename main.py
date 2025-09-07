@@ -2,107 +2,170 @@ import ccxt
 import requests
 import pandas as pd
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import logging
 import os
 import firebase_admin # type: ignore
 from firebase_admin import credentials, firestore # type: ignore
 import json
 
+kst =  datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=9)))
 # ----------------- 로깅 설정 -----------------
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
 
 # ----------------- Firebase Admin 초기화 -----------------
-
 # Secret Manager 전용 초기화 (보안 권장)
 service_account_json = os.getenv('FIREBASE_SERVICE_ACCOUNT_JSON')
+if not service_account_json:
+    # Cloud Run Jobs에서 시크릿 파일 경로로 시도
+    secret_file = '/secrets/SERVICE_ACCOUNT_KEY'
+    if os.path.exists(secret_file):
+        with open(secret_file, 'r') as f:
+            service_account_json = f.read()
+    
 if service_account_json:
     cred = credentials.Certificate(json.loads(service_account_json))
     firebase_admin.initialize_app(cred)
     db = firestore.client()
 else:
-    raise ValueError("FIREBASE_SERVICE_ACCOUNT_JSON 환경변수가 설정되지 않았습니다. Secret Manager에서 시크릿을 주입해주세요.")
+    raise ValueError("Firebase 서비스 계정 키를 찾을 수 없습니다. FIREBASE_SERVICE_ACCOUNT_JSON 환경변수 또는 /secrets/SERVICE_ACCOUNT_KEY 파일을 확인해주세요.")
 
 # ----------------- 제외할 거래소 리스트 -----------------
-EXCLUDED_EXCHANGES = [
-                    'alpaca', 'ace', 'idex', 'deribit', 'huobi', 'coinmetro', 'ndax', 'tradeogre', 'currencycom', 'kuna', 'lykke'
-]
-
+EXCLUDED_EXCHANGES = ['alpaca', 'huobi']
 # ----------------- 컬렉션 이름과 날짜 -----------------
-today_str = datetime.utcnow().strftime("%Y%m%d")
+today_str = kst.strftime("%Y%m%d")
 tickers_collection = f"tickers_{today_str}"
 logos_collection = f"logos_{today_str}"
 failed_collection = f"failed_exchanges_{today_str}"
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
-    cutoff_date = datetime.utcnow() - timedelta(days=7)
+    # 일주일 전부터 삭제 (테스트용: 어제부터 삭제)
+    cutoff_date = kst - timedelta(days=7)  # 원래: days=7, 테스트: days=1
     cutoff_str = cutoff_date.strftime("%Y%m%d")
+    logger.info(f"🗑️ 오래된 컬렉션 정리 시작 (prefix: {prefix}, cutoff: {cutoff_str})")
+    
     collections = db.collections()
+    deleted_count = 0
+    
     for col in collections:
         col_id = col.id
         if col_id.startswith(prefix):
+            # 날짜 부분 추출 (예: tickers_20250904 -> 20250904)
             date_part = col_id.split("_")[-1]
-            if date_part < cutoff_str:
-                # 문서 단위 삭제
-                for doc in col.stream():
-                    doc.reference.delete()
-                logger.info(f"🗑️ 오래된 컬렉션 삭제: {col_id}")
+            
+            # 날짜 형식 검증 (8자리 숫자)
+            if len(date_part) == 8 and date_part.isdigit():
+                if date_part <= cutoff_str:  # cutoff 날짜보다 이전만 삭제
+                    try:
+                        # 배치 삭제 방식으로 변경
+                        doc_count = 0
+                        batch = db.batch()
+                        batch_size = 0
+                        max_batch_size = 500  # Firestore 배치 제한
+                        
+                        for doc in col.stream():
+                            batch.delete(doc.reference)
+                            doc_count += 1
+                            batch_size += 1
+                            
+                            # 배치 크기 제한에 도달하면 커밋
+                            if batch_size >= max_batch_size:
+                                batch.commit()
+                                logger.info(f"🔄 배치 삭제 진행: {col_id} ({doc_count}개 문서)")
+                                batch = db.batch()
+                                batch_size = 0
+                        
+                        # 남은 문서들 커밋
+                        if batch_size > 0:
+                            batch.commit()
+                        
+                        logger.info(f"🗑️ 오래된 컬렉션 삭제: {col_id} ({doc_count}개 문서)")
+                        deleted_count += 1
+                    except Exception as e:
+                        logger.error(f"❌ 컬렉션 삭제 실패: {col_id} - {e}")
+                        # 개별 문서 삭제로 폴백 시도
+                        try:
+                            logger.info(f"🔄 개별 문서 삭제로 폴백 시도: {col_id}")
+                            docs = col.limit(100).stream()  # 제한된 개수로 시도
+                            for doc in docs:
+                                doc.reference.delete()
+                            logger.info(f"✅ 폴백 삭제 성공: {col_id}")
+                            deleted_count += 1
+                        except Exception as fallback_error:
+                            logger.error(f"❌ 폴백 삭제도 실패: {col_id} - {fallback_error}")
+                else:
+                    logger.info(f"📅 컬렉션 유지: {col_id} (날짜: {date_part})")
+            else:
+                logger.warning(f"⚠️ 잘못된 날짜 형식: {col_id}")
+    
+    logger.info(f"✅ 오래된 컬렉션 정리 완료: {deleted_count}개 삭제")
 
-# ----------------- HTX 공용 API 함수 -----------------
-def fetch_htx_markets(coin_map, collection_name):
+# ----------------- HTX CoinGecko API 함수 -----------------
+def fetch_htx_markets_via_coingecko(tickers_collection):
+    """CoinGecko API를 통해 HTX 거래쌍 데이터 수집"""
     try:
-        url = "https://api.htx.com/v1/common/symbols"
-        headers = {
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-            "Accept": "application/json",
-            "Connection": "close",
-        }
-        response = requests.get(url, timeout=30, headers=headers)
-        if response.status_code == 403:
-            raise ValueError("HTX 403 Forbidden: WAF/접근 제한으로 공용 API 접근이 차단됨")
-        response.raise_for_status()
-        if not response.text.strip():
-            raise ValueError("HTX API 응답이 비어있음")
-        res = response.json()
-        if res.get("status") != "ok":
-            raise ValueError(f"HTX API 상태 오류: {res.get('status')}")
-        result = []
-        for t in res['data']:
-            base = t['base-currency'].upper()
-            target = t['quote-currency'].upper()
-            pair = f"{base}/{target}"
-            full_name = coin_map.get(base, base)
-            # Firestore 문서 ID는 특수문자 제한이 있으므로 안전하게 생성 (htx_접두)
-            doc_id = f"htx_{base}_{target}".replace("/", "_").replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
-            db.collection(collection_name).document(doc_id).set({
-                "ticker": base,
-                "full_name": full_name,
-                "exchange": "htx",
-                "pair": pair,
-                "vs_currency": target,
-                "timestamp": datetime.utcnow()
-            })
-            result.append({
-                "ticker": base,
-                "full_name": full_name,
-                "exchange": "htx",
-                "pair": pair,
-                "vs_currency": target
-            })
-        return result
+        # CoinGecko에서 HTX 거래소 ID 확인 (htx 또는 huobi)
+        htx_exchange_id = "huobi"  # 또는 "huobi"
+        
+        # HTX 거래소의 티커 데이터 가져오기
+        url = f"https://api.coingecko.com/api/v3/exchanges/{htx_exchange_id}/tickers"
+        
+        logger.info(f"🔄 CoinGecko를 통해 HTX 데이터 수집 시도")
+        response = requests.get(url)
+        
+        if response.status_code == 200:
+            data = response.json()
+            result = []
+            
+            for ticker in data.get('tickers', []):
+                try:
+                    # 거래쌍 파싱 (예: "BTC/USDT")
+                    base = ticker.get('base', '')
+                    target = ticker.get('target', '')
+                    
+                    if base and target:
+                        pair = f"{base}/{target}"
+                        doc_id = f"HTX_{base}_{target}"
+                        
+                        db.collection(tickers_collection).document(doc_id).set({
+                            "ticker": base,
+                            "exchange": "HTX",
+                            "pair": pair,
+                            "vs_currency": target,
+                            "timestamp": kst.strftime("%Y%m%d"),
+                            "source": "coingecko"  # 데이터 소스 표시
+                        })
+                        
+                        result.append({
+                            "ticker": base,
+                            "exchange": "HTX",
+                            "pair": pair,
+                            "vs_currency": target
+                        })
+                except Exception as e:
+                    logger.warning(f"⚠️ HTX 티커 처리 오류: {e}")
+                    continue
+            
+            logger.info(f"✅ CoinGecko를 통해 HTX 데이터 수집 완료: {len(result)}개")
+            return result
+            
+        elif response.status_code == 404:
+            logger.warning(f"⚠️ HTX 거래소를 CoinGecko에서 찾을 수 없음")
+            return []
+        else:
+            logger.error(f"❌ CoinGecko API 오류: {response.status_code}")
+            return []
+            
     except Exception as e:
-        logger.error(f"💥 HTX 예상치 못한 오류: {e}")
-        raise
+        logger.error(f"💥 CoinGecko HTX 데이터 수집 오류: {e}")
+        return []
 
 # ----------------- 거래소 티커/페어 수집 -----------------
 def collect_exchange_tickers():
     delete_old_collections("tickers_")
     delete_old_collections("failed_exchanges_")
-    
-    cg_coins = requests.get("https://api.coingecko.com/api/v3/coins/list").json()
-    coin_map = {c['symbol'].upper(): c['name'] for c in cg_coins}
     
     exchange_ids = [ex for ex in ccxt.exchanges if ex not in EXCLUDED_EXCHANGES]
 
@@ -134,49 +197,98 @@ def collect_exchange_tickers():
     for ex_id in exchange_ids:
         try:
             if ex_id == "htx":
-                data = fetch_htx_markets(coin_map, tickers_collection)
+                # CoinGecko를 통해 HTX 데이터 수집
+                data = fetch_htx_markets_via_coingecko(tickers_collection)
                 all_exchange_data.extend(data)
                 completed_exchanges.append(ex_id)
-                logger.info(f"✅ {ex_id} 처리 완료 (공용 API)")
+                logger.info(f"✅ {ex_id} 처리 완료 (CoinGecko)")
                 continue
 
             exchange_class = getattr(ccxt, ex_id)
             exchange = exchange_class()
             markets = exchange.load_markets()
             
+            processed_pairs = 0
+            skipped_pairs = 0
+            
             for pair, info in markets.items():
-                # 접미 ":QUOTE" 제거 (예: "AVAX/GUSD:GUSD")
-                if ":" in pair:
-                    pair = pair.split(":")[0]
-                # "/" 없는 심볼 보완 시도 (예: 파생상품 심볼)
-                if "/" not in pair:
-                    base_sym = (info.get('base') or '').upper()
-                    quote_sym = (info.get('quote') or '').upper()
-                    if base_sym and quote_sym:
-                        pair = f"{base_sym}/{quote_sym}"
-                    else:
-                        # 불완전 심볼은 스킵
+                try:
+                    # pair가 None이거나 빈 문자열인 경우 스킵
+                    if not pair or not isinstance(pair, str):
+                        skipped_pairs += 1
                         continue
-                ticker = pair.split("/")[0].upper()
-                vs_currency = pair.split("/")[1].upper()
-                full_name = coin_map.get(ticker, ticker)
-                # Firestore 문서 ID는 특수문자 제한이 있으므로 안전하게 생성 (exchange_ticker_vs)
-                doc_id = f"{ex_id}_{ticker}_{vs_currency}".replace("/", "_").replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
-                db.collection(tickers_collection).document(doc_id).set({
-                    "ticker": ticker,
-                    "full_name": full_name,
-                    "exchange": ex_id,
-                    "pair": pair,
-                    "vs_currency": vs_currency,
-                    "timestamp": datetime.utcnow()
-                })
-                all_exchange_data.append({
-                    "ticker": ticker,
-                    "full_name": full_name,
-                    "exchange": ex_id,
-                    "pair": pair,
-                    "vs_currency": vs_currency
-                })
+                    
+                    # ":"가 포함된 심볼은 파생상품이므로 스킵 (예: "AVAX/GUSD:GUSD")
+                    if ":" in pair:
+                        skipped_pairs += 1
+                        continue
+                    
+                    # "/" 없는 심볼 보완 시도 (예: 파생상품 심볼)
+                    if "/" not in pair:
+                        base_sym = info.get('base') if info else None
+                        quote_sym = info.get('quote') if info else None
+                        
+                        # None 체크 및 문자열 변환
+                        if base_sym is not None and quote_sym is not None:
+                            try:
+                                base_sym = str(base_sym).strip().upper()
+                                quote_sym = str(quote_sym).strip().upper()
+                                if base_sym and quote_sym:
+                                    pair = f"{base_sym}/{quote_sym}"
+                                else:
+                                    skipped_pairs += 1
+                                    continue
+                            except (TypeError, AttributeError) as e:
+                                logger.warning(f"⚠️ {ex_id} 심볼 변환 오류: {pair} - {e}")
+                                skipped_pairs += 1
+                                continue
+                        else:
+                            skipped_pairs += 1
+                            continue
+                    
+                    # pair 분할 및 검증
+                    if "/" not in pair:
+                        skipped_pairs += 1
+                        continue
+                        
+                    pair_parts = pair.split("/")
+                    if len(pair_parts) != 2:
+                        skipped_pairs += 1
+                        continue
+                        
+                    ticker = pair_parts[0].strip().upper()
+                    vs_currency = pair_parts[1].strip().upper()
+                    
+                    # 빈 문자열 체크
+                    if not ticker or not vs_currency:
+                        skipped_pairs += 1
+                        continue
+                    
+                    # Firestore 문서 ID는 특수문자 제한이 있으므로 안전하게 생성
+                    doc_id = f"{ex_id.upper()}_{ticker}_{vs_currency}".replace("/", "_").replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
+                    
+                    db.collection(tickers_collection).document(doc_id).set({
+                        "ticker": ticker,
+                        "exchange": ex_id.upper(),
+                        "pair": pair,
+                        "vs_currency": vs_currency,
+                        "timestamp": kst.strftime("%Y%m%d"),
+                        "source": "ccxt"
+                    })
+                    all_exchange_data.append({
+                        "ticker": ticker,
+                        "exchange": ex_id.upper(),
+                        "pair": pair,
+                        "vs_currency": vs_currency
+                    })
+                    processed_pairs += 1
+                    
+                except Exception as e:
+                    logger.warning(f"⚠️ {ex_id} 페어 처리 오류: {pair} - {e}")
+                    skipped_pairs += 1
+                    continue
+            
+            logger.info(f"📊 {ex_id} 처리 통계: {processed_pairs}개 처리, {skipped_pairs}개 스킵")
             
             completed_exchanges.append(ex_id)
             logger.info(f"✅ {ex_id} 처리 완료 (CCXT)")
@@ -186,7 +298,7 @@ def collect_exchange_tickers():
             failed_exchanges.append({
                 'exchange': ex_id,
                 'error': str(e),
-                'timestamp': datetime.utcnow()
+                'timestamp': kst
             })
             db.collection(failed_collection).document(ex_id).set(failed_exchanges[-1])
             logger.warning(f"⚠️ {ex_id} 실패: {e}")
@@ -239,7 +351,7 @@ def collect_coingecko_top_coins():
                 "full_name": full_name,
                 "logo_url": logo_url,
                 "market_cap_rank": market_cap_rank,
-                "timestamp": datetime.utcnow()
+                "timestamp": kst.strftime("%Y%m%d")
             })
             coins_list.append({
                 "ticker": ticker,
