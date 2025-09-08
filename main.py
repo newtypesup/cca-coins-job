@@ -32,17 +32,26 @@ else:
     raise ValueError("Firebase 서비스 계정 키를 찾을 수 없습니다. FIREBASE_SERVICE_ACCOUNT_JSON 환경변수 또는 /secrets/SERVICE_ACCOUNT_KEY 파일을 확인해주세요.")
 
 # ----------------- 제외할 거래소 리스트 -----------------
-EXCLUDED_EXCHANGES = ['alpaca', 'huobi']
+EXCLUDED_EXCHANGES = ['ace', 'alpaca', 'coinmetro', 'currencycom', 
+                    'gemini', 'htx', 'huobi', 'idex', 'kuna', 
+                    'lykke', 'tradeogre', 'binanceusdm', 
+                    'binancecoinm', 'bitpanda', 'blofin', 
+                    'krakenfutures', 'kucoinfutures', 
+                    'onetrading', 'paradex', 'poloniexfutures', 
+                    'woofipro', 'delta', 'vertex', 'oxfun', 
+                    'bitmex', 'coinbaseinternational'
+                ]   
 # ----------------- 컬렉션 이름과 날짜 -----------------
 today_str = kst.strftime("%Y%m%d")
 tickers_collection = f"tickers_{today_str}"
 logos_collection = f"logos_{today_str}"
 failed_collection = f"failed_exchanges_{today_str}"
+completed_collection = f"completed_exchanges_{today_str}"
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
     # 일주일 전부터 삭제 (테스트용: 어제부터 삭제)
-    cutoff_date = kst - timedelta(days=7)  # 원래: days=7, 테스트: days=1
+    cutoff_date = kst - timedelta(days=1)  # 원래: days=7, 테스트: days=1
     cutoff_str = cutoff_date.strftime("%Y%m%d")
     logger.info(f"🗑️ 오래된 컬렉션 정리 시작 (prefix: {prefix}, cutoff: {cutoff_str})")
     
@@ -103,16 +112,29 @@ def delete_old_collections(prefix):
     logger.info(f"✅ 오래된 컬렉션 정리 완료: {deleted_count}개 삭제")
 
 # ----------------- HTX CoinGecko API 함수 -----------------
-def fetch_htx_markets_via_coingecko(tickers_collection):
-    """CoinGecko API를 통해 HTX 거래쌍 데이터 수집"""
+# CoinGecko에서 지원하는 거래소 매핑
+COINGECKO_EXCHANGES = {
+    "htx": "huobi",      # HTX는 CoinGecko에서 huobi ID 사용
+    "gemini": "gemini",  # Gemini는 동일한 ID 사용
+    # 추가 거래소들...
+    # "binance": "binance",
+    # "coinbase": "coinbase_pro",
+    # "kraken": "kraken",
+}
+
+def fetch_exchange_via_coingecko(exchange_id, exchange_name, tickers_collection):
+    """CoinGecko API를 통해 거래소 거래쌍 데이터 수집 (범용 함수)"""
     try:
-        # CoinGecko에서 HTX 거래소 ID 확인 (htx 또는 huobi)
-        htx_exchange_id = "huobi"  # 또는 "huobi"
+        # CoinGecko 거래소 ID 확인
+        coingecko_id = COINGECKO_EXCHANGES.get(exchange_id)
+        if not coingecko_id:
+            logger.warning(f"⚠️ {exchange_name}은 CoinGecko에서 지원하지 않음")
+            return []
         
-        # HTX 거래소의 티커 데이터 가져오기
-        url = f"https://api.coingecko.com/api/v3/exchanges/{htx_exchange_id}/tickers"
+        # 거래소의 티커 데이터 가져오기
+        url = f"https://api.coingecko.com/api/v3/exchanges/{coingecko_id}/tickers"
         
-        logger.info(f"🔄 CoinGecko를 통해 HTX 데이터 수집 시도")
+        logger.info(f"🔄 CoinGecko를 통해 {exchange_name} 데이터 수집 시도")
         response = requests.get(url)
         
         if response.status_code == 200:
@@ -127,47 +149,55 @@ def fetch_htx_markets_via_coingecko(tickers_collection):
                     
                     if base and target:
                         pair = f"{base}/{target}"
-                        doc_id = f"HTX_{base}_{target}"
+                        doc_id = f"{exchange_name}_{base}_{target}"
+                        
+                        # 검색용 키워드 생성 (예: "BTCUSDT" -> ["B", "BT", "BTC", "BTCU", "BTCUS", "BTCUSD", "BTCUSDT"])
+                        pair_no_slash = pair.replace("/", "")
+                        keywords = [pair_no_slash[0:i+1] for i in range(1, len(pair_no_slash))]
                         
                         db.collection(tickers_collection).document(doc_id).set({
                             "ticker": base,
-                            "exchange": "HTX",
+                            "exchange": exchange_name,
                             "pair": pair,
                             "vs_currency": target,
+                            "keywords": keywords,
                             "timestamp": kst.strftime("%Y%m%d"),
                             "source": "coingecko"  # 데이터 소스 표시
                         })
                         
                         result.append({
                             "ticker": base,
-                            "exchange": "HTX",
+                            "exchange": exchange_name,
                             "pair": pair,
                             "vs_currency": target
                         })
                 except Exception as e:
-                    logger.warning(f"⚠️ HTX 티커 처리 오류: {e}")
+                    logger.warning(f"⚠️ {exchange_name} 티커 처리 오류: {e}")
                     continue
             
-            logger.info(f"✅ CoinGecko를 통해 HTX 데이터 수집 완료: {len(result)}개")
+            logger.info(f"✅ CoinGecko를 통해 {exchange_name} 데이터 수집 완료: {len(result)}개")
             return result
             
         elif response.status_code == 404:
-            logger.warning(f"⚠️ HTX 거래소를 CoinGecko에서 찾을 수 없음")
+            logger.warning(f"⚠️ {exchange_name} 거래소를 CoinGecko에서 찾을 수 없음")
             return []
         else:
             logger.error(f"❌ CoinGecko API 오류: {response.status_code}")
             return []
             
     except Exception as e:
-        logger.error(f"💥 CoinGecko HTX 데이터 수집 오류: {e}")
+        logger.error(f"💥 CoinGecko {exchange_name} 데이터 수집 오류: {e}")
         return []
 
 # ----------------- 거래소 티커/페어 수집 -----------------
 def collect_exchange_tickers():
     delete_old_collections("tickers_")
     delete_old_collections("failed_exchanges_")
+    delete_old_collections("completed_exchanges_")
     
-    exchange_ids = [ex for ex in ccxt.exchanges if ex not in EXCLUDED_EXCHANGES]
+    # EXCLUDED_EXCHANGES에서 CoinGecko 거래소는 제외 (CoinGecko로 처리할 거래소는 항상 포함)
+    coingecko_excluded = [ex for ex in EXCLUDED_EXCHANGES if ex not in COINGECKO_EXCHANGES]
+    exchange_ids = [ex for ex in ccxt.exchanges if ex not in coingecko_excluded]
 
     # ----- 선택적 화이트리스트 적용 -----
     whitelist_raw = os.getenv('EXCHANGE_WHITELIST', '').strip()
@@ -196,11 +226,22 @@ def collect_exchange_tickers():
 
     for ex_id in exchange_ids:
         try:
-            if ex_id == "htx":
-                # CoinGecko를 통해 HTX 데이터 수집
-                data = fetch_htx_markets_via_coingecko(tickers_collection)
+            # CoinGecko로 처리할 거래소들 확인
+            if ex_id in COINGECKO_EXCHANGES:
+                # CoinGecko를 통해 거래소 데이터 수집
+                data = fetch_exchange_via_coingecko(ex_id, ex_id, tickers_collection)
                 all_exchange_data.extend(data)
                 completed_exchanges.append(ex_id)
+                
+                # 성공한 거래소 정보 저장
+                db.collection(completed_collection).document(ex_id).set({
+                    "exchange": ex_id,
+                    "method": "coingecko",
+                    "pairs_count": len(data),
+                    "timestamp": kst.strftime("%Y%m%d"),
+                    "status": "success"
+                })
+                
                 logger.info(f"✅ {ex_id} 처리 완료 (CoinGecko)")
                 continue
 
@@ -265,19 +306,24 @@ def collect_exchange_tickers():
                         continue
                     
                     # Firestore 문서 ID는 특수문자 제한이 있으므로 안전하게 생성
-                    doc_id = f"{ex_id.upper()}_{ticker}_{vs_currency}".replace("/", "_").replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
+                    doc_id = f"{ex_id}_{ticker}_{vs_currency}".replace("/", "_").replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
+                    
+                    # 검색용 키워드 생성 (예: "BTCUSDT" -> ["B", "BT", "BTC", "BTCU", "BTCUS", "BTCUSD", "BTCUSDT"])
+                    pair_no_slash = pair.replace("/", "")
+                    keywords = [pair_no_slash[0:i+1] for i in range(1, len(pair_no_slash))]
                     
                     db.collection(tickers_collection).document(doc_id).set({
                         "ticker": ticker,
-                        "exchange": ex_id.upper(),
+                        "exchange": ex_id,
                         "pair": pair,
                         "vs_currency": vs_currency,
+                        "keywords": keywords,
                         "timestamp": kst.strftime("%Y%m%d"),
                         "source": "ccxt"
                     })
                     all_exchange_data.append({
                         "ticker": ticker,
-                        "exchange": ex_id.upper(),
+                        "exchange": ex_id,
                         "pair": pair,
                         "vs_currency": vs_currency
                     })
@@ -291,6 +337,17 @@ def collect_exchange_tickers():
             logger.info(f"📊 {ex_id} 처리 통계: {processed_pairs}개 처리, {skipped_pairs}개 스킵")
             
             completed_exchanges.append(ex_id)
+            
+            # 성공한 거래소 정보 저장
+            db.collection(completed_collection).document(ex_id).set({
+                "exchange": ex_id,
+                "method": "ccxt",
+                "pairs_count": processed_pairs,
+                "skipped_count": skipped_pairs,
+                "timestamp": kst.strftime("%Y%m%d"),
+                "status": "success"
+            })
+            
             logger.info(f"✅ {ex_id} 처리 완료 (CCXT)")
             time.sleep(5)
             
@@ -364,6 +421,7 @@ def collect_coingecko_top_coins():
         
     return pd.DataFrame(coins_list).drop_duplicates(subset=["ticker", "full_name"])
 
+
 # ----------------- 메인 실행 -----------------
 if __name__ == "__main__":
     try:
@@ -387,8 +445,10 @@ if __name__ == "__main__":
             logger.info("   오래된 컬렉션 정리 시작 (RUN_MODE=cleanup)")
             delete_old_collections("tickers_")
             delete_old_collections("failed_exchanges_")
+            delete_old_collections("completed_exchanges_")
             delete_old_collections("logos_")
             logger.info("✅ 오래된 컬렉션 정리 완료")
+
 
         else:
             logger.info("   거래소 티커/페어 수집 시작 (RUN_MODE=all)")
