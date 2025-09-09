@@ -43,15 +43,15 @@ EXCLUDED_EXCHANGES = ['ace', 'alpaca', 'coinmetro', 'currencycom',
                 ]   
 # ----------------- 컬렉션 이름과 날짜 -----------------
 today_str = kst.strftime("%Y%m%d")
-tickers_collection = f"tickers_{today_str}"
-logos_collection = f"logos_{today_str}"
+tickers_collection = "tickers"  # 날짜 제거, 단일 컬렉션 사용
+logos_collection = "logos"      # 날짜 제거, 단일 컬렉션 사용
 failed_collection = f"failed_exchanges_{today_str}"
 completed_collection = f"completed_exchanges_{today_str}"
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
     # 일주일 전부터 삭제 (테스트용: 어제부터 삭제)
-    cutoff_date = kst - timedelta(days=1)  # 원래: days=7, 테스트: days=1
+    cutoff_date = kst - timedelta(days=7)  # 원래: days=7, 테스트: days=1
     cutoff_str = cutoff_date.strftime("%Y%m%d")
     logger.info(f"🗑️ 오래된 컬렉션 정리 시작 (prefix: {prefix}, cutoff: {cutoff_str})")
     
@@ -61,7 +61,11 @@ def delete_old_collections(prefix):
     for col in collections:
         col_id = col.id
         if col_id.startswith(prefix):
-            # 날짜 부분 추출 (예: tickers_20250904 -> 20250904)
+            # tickers, logos 컬렉션은 삭제하지 않음
+            if col_id in ['tickers', 'logos']:
+                continue
+                
+            # 날짜 부분 추출 (예: failed_exchanges_20250904 -> 20250904)
             date_part = col_id.split("_")[-1]
             
             # 날짜 형식 검증 (8자리 숫자)
@@ -110,6 +114,73 @@ def delete_old_collections(prefix):
                 logger.warning(f"⚠️ 잘못된 날짜 형식: {col_id}")
     
     logger.info(f"✅ 오래된 컬렉션 정리 완료: {deleted_count}개 삭제")
+
+# ----------------- tickers, logos 컬렉션에서 오래된 문서 삭제 -----------------
+def delete_old_documents_from_collections():
+    """tickers, logos 컬렉션에서 timestamp 필드가 일주일 전 이전인 문서들을 삭제"""
+    cutoff_date = kst - timedelta(days=1)  # 일주일 전
+    cutoff_str = cutoff_date.strftime("%Y%m%d")
+    logger.info(f"🗑️ tickers, logos 컬렉션에서 오래된 문서 삭제 시작 (cutoff: {cutoff_str})")
+    
+    collections_to_clean = ['tickers', 'logos']
+    total_deleted = 0
+    
+    for collection_name in collections_to_clean:
+        try:
+            collection_ref = db.collection(collection_name)
+            deleted_count = 0
+            batch = db.batch()
+            batch_size = 0
+            max_batch_size = 500  # Firestore 배치 제한
+            
+            # 컬렉션의 모든 문서를 스트림으로 가져와서 timestamp 확인
+            for doc in collection_ref.stream():
+                doc_data = doc.to_dict()
+                doc_timestamp = doc_data.get('timestamp', '')
+                
+                # timestamp가 cutoff 날짜보다 이전이면 삭제 대상
+                if doc_timestamp and doc_timestamp <= cutoff_str:
+                    batch.delete(doc.reference)
+                    deleted_count += 1
+                    batch_size += 1
+                    
+                    # 배치 크기 제한에 도달하면 커밋
+                    if batch_size >= max_batch_size:
+                        batch.commit()
+                        logger.info(f"🔄 {collection_name} 배치 삭제 진행: {deleted_count}개 문서")
+                        batch = db.batch()
+                        batch_size = 0
+            
+            # 남은 문서들 커밋
+            if batch_size > 0:
+                batch.commit()
+            
+            logger.info(f"🗑️ {collection_name} 컬렉션에서 오래된 문서 삭제: {deleted_count}개")
+            total_deleted += deleted_count
+            
+        except Exception as e:
+            logger.error(f"❌ {collection_name} 컬렉션 문서 삭제 실패: {e}")
+            # 개별 문서 삭제로 폴백 시도
+            try:
+                logger.info(f"🔄 {collection_name} 개별 문서 삭제로 폴백 시도")
+                collection_ref = db.collection(collection_name)
+                fallback_deleted = 0
+                
+                for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
+                    doc_data = doc.to_dict()
+                    doc_timestamp = doc_data.get('timestamp', '')
+                    
+                    if doc_timestamp and doc_timestamp < cutoff_str:
+                        doc.reference.delete()
+                        fallback_deleted += 1
+                
+                logger.info(f"✅ {collection_name} 폴백 삭제 성공: {fallback_deleted}개")
+                total_deleted += fallback_deleted
+                
+            except Exception as fallback_error:
+                logger.error(f"❌ {collection_name} 폴백 삭제도 실패: {fallback_error}")
+    
+    logger.info(f"✅ tickers, logos 컬렉션 오래된 문서 정리 완료: 총 {total_deleted}개 삭제")
 
 # ----------------- HTX CoinGecko API 함수 -----------------
 # CoinGecko에서 지원하는 거래소 매핑
@@ -191,9 +262,8 @@ def fetch_exchange_via_coingecko(exchange_id, exchange_name, tickers_collection)
 
 # ----------------- 거래소 티커/페어 수집 -----------------
 def collect_exchange_tickers():
-    delete_old_collections("tickers_")
-    delete_old_collections("failed_exchanges_")
-    delete_old_collections("completed_exchanges_")
+    delete_old_collections("completed_exchanges_")  # completed_exchanges_날짜 컬렉션만 삭제
+    delete_old_documents_from_collections()  # tickers, logos 컬렉션에서 오래된 문서 삭제
     
     # EXCLUDED_EXCHANGES에서 CoinGecko 거래소는 제외 (CoinGecko로 처리할 거래소는 항상 포함)
     coingecko_excluded = [ex for ex in EXCLUDED_EXCHANGES if ex not in COINGECKO_EXCHANGES]
@@ -355,7 +425,7 @@ def collect_exchange_tickers():
             failed_exchanges.append({
                 'exchange': ex_id,
                 'error': str(e),
-                'timestamp': kst
+                'timestamp': kst.strftime("%Y%m%d")
             })
             db.collection(failed_collection).document(ex_id).set(failed_exchanges[-1])
             logger.warning(f"⚠️ {ex_id} 실패: {e}")
@@ -382,7 +452,7 @@ def get_with_retry(url, params, retries=5, backoff_factor=2, initial_delay=1):
 
 # ----------------- CoinGecko 상위 2000개 코인 수집 -----------------
 def collect_coingecko_top_coins():
-    delete_old_collections("logos_")
+    # logos 컬렉션에서 오래된 문서 삭제는 collect_exchange_tickers()에서 이미 처리됨
     url_cg = "https://api.coingecko.com/api/v3/coins/markets"
     params_cg = {
         "vs_currency": "usd",
@@ -443,10 +513,8 @@ if __name__ == "__main__":
 
         elif run_mode == 'cleanup':
             logger.info("   오래된 컬렉션 정리 시작 (RUN_MODE=cleanup)")
-            delete_old_collections("tickers_")
-            delete_old_collections("failed_exchanges_")
-            delete_old_collections("completed_exchanges_")
-            delete_old_collections("logos_")
+            delete_old_collections("completed_exchanges_")  # completed_exchanges_날짜 컬렉션만 삭제
+            delete_old_documents_from_collections()  # tickers, logos 컬렉션에서 오래된 문서 삭제
             logger.info("✅ 오래된 컬렉션 정리 완료")
 
 
