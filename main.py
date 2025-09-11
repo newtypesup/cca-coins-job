@@ -50,8 +50,11 @@ completed_collection = f"completed_exchanges_{today_str}"
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
-    # 일주일 전부터 삭제 (테스트용: 어제부터 삭제)
-    cutoff_date = kst - timedelta(days=7)  # 원래: days=7, 테스트: days=1
+    # failed_exchanges_ 컬렉션은 7일, 나머지는 3일 전부터 삭제
+    if prefix == "failed_exchanges_":
+        cutoff_date = kst - timedelta(days=7)  # 일주일 전
+    else:
+        cutoff_date = kst - timedelta(days=3)  # 3일 전
     cutoff_str = cutoff_date.strftime("%Y%m%d")
     logger.info(f"🗑️ 오래된 컬렉션 정리 시작 (prefix: {prefix}, cutoff: {cutoff_str})")
     
@@ -117,8 +120,8 @@ def delete_old_collections(prefix):
 
 # ----------------- tickers, logos 컬렉션에서 오래된 문서 삭제 -----------------
 def delete_old_documents_from_collections():
-    """tickers, logos 컬렉션에서 timestamp 필드가 일주일 전 이전인 문서들을 삭제"""
-    cutoff_date = kst - timedelta(days=1)  # 일주일 전
+    """tickers, logos 컬렉션에서 timestamp 필드가 3일 전 이전인 문서들을 삭제"""
+    cutoff_date = kst - timedelta(days=3)  # 3일 전
     cutoff_str = cutoff_date.strftime("%Y%m%d")
     logger.info(f"🗑️ tickers, logos 컬렉션에서 오래된 문서 삭제 시작 (cutoff: {cutoff_str})")
     
