@@ -1,4 +1,3 @@
-import ccxt
 import requests
 import pandas as pd
 import time
@@ -31,16 +30,8 @@ if service_account_json:
 else:
     raise ValueError("Firebase 서비스 계정 키를 찾을 수 없습니다. FIREBASE_SERVICE_ACCOUNT_JSON 환경변수 또는 /secrets/SERVICE_ACCOUNT_KEY 파일을 확인해주세요.")
 
-# ----------------- 제외할 거래소 리스트 -----------------
-EXCLUDED_EXCHANGES = ['ace', 'alpaca', 'coinmetro', 'currencycom', 
-                    'gemini', 'htx', 'huobi', 'idex', 'kuna', 
-                    'lykke', 'tradeogre', 'binanceusdm', 
-                    'binancecoinm', 'bitpanda', 'blofin', 
-                    'krakenfutures', 'kucoinfutures', 
-                    'onetrading', 'paradex', 'poloniexfutures', 
-                    'woofipro', 'delta', 'vertex', 'oxfun', 
-                    'bitmex', 'coinbaseinternational'
-                ]   
+# ----------------- CoinGecko API 설정 -----------------
+# CoinGecko API를 사용하여 상위 150개 거래소 처리   
 # ----------------- 컬렉션 이름과 날짜 -----------------
 today_str = kst.strftime("%Y%m%d")
 tickers_collection = "tickers"  # 날짜 제거, 단일 컬렉션 사용
@@ -185,254 +176,159 @@ def delete_old_documents_from_collections():
     
     logger.info(f"✅ tickers, logos 컬렉션 오래된 문서 정리 완료: 총 {total_deleted}개 삭제")
 
-# ----------------- HTX CoinGecko API 함수 -----------------
-# CoinGecko에서 지원하는 거래소 매핑
-COINGECKO_EXCHANGES = {
-    "htx": "huobi",      # HTX는 CoinGecko에서 huobi ID 사용
-    "gemini": "gemini",  # Gemini는 동일한 ID 사용
-    # 추가 거래소들...
-    # "binance": "binance",
-    # "coinbase": "coinbase_pro",
-    # "kraken": "kraken",
-}
 
-def fetch_exchange_via_coingecko(exchange_id, exchange_name, tickers_collection):
-    """CoinGecko API를 통해 거래소 거래쌍 데이터 수집 (범용 함수)"""
-    try:
-        # CoinGecko 거래소 ID 확인
-        coingecko_id = COINGECKO_EXCHANGES.get(exchange_id)
-        if not coingecko_id:
-            logger.warning(f"⚠️ {exchange_name}은 CoinGecko에서 지원하지 않음")
-            return []
-        
-        # 거래소의 티커 데이터 가져오기
-        url = f"https://api.coingecko.com/api/v3/exchanges/{coingecko_id}/tickers"
-        
-        logger.info(f"🔄 CoinGecko를 통해 {exchange_name} 데이터 수집 시도")
-        response = requests.get(url)
-        
-        if response.status_code == 200:
-            data = response.json()
-            result = []
-            
-            for ticker in data.get('tickers', []):
-                try:
-                    # 거래쌍 파싱 (예: "BTC/USDT")
-                    base = ticker.get('base', '')
-                    target = ticker.get('target', '')
-                    
-                    if base and target:
-                        pair = f"{base}/{target}"
-                        doc_id = f"{exchange_name}_{base}_{target}"
-                        
-                        # 검색용 키워드 생성 (예: "BTCUSDT" -> ["B", "BT", "BTC", "BTCU", "BTCUS", "BTCUSD", "BTCUSDT"])
-                        pair_no_slash = pair.replace("/", "")
-                        keywords = [pair_no_slash[0:i+1] for i in range(1, len(pair_no_slash))]
-                        
-                        db.collection(tickers_collection).document(doc_id).set({
-                            "ticker": base,
-                            "exchange": exchange_name,
-                            "pair": pair,
-                            "vs_currency": target,
-                            "keywords": keywords,
-                            "timestamp": kst.strftime("%Y%m%d"),
-                            "source": "coingecko"  # 데이터 소스 표시
-                        })
-                        
-                        result.append({
-                            "ticker": base,
-                            "exchange": exchange_name,
-                            "pair": pair,
-                            "vs_currency": target
-                        })
-                except Exception as e:
-                    logger.warning(f"⚠️ {exchange_name} 티커 처리 오류: {e}")
-                    continue
-            
-            logger.info(f"✅ CoinGecko를 통해 {exchange_name} 데이터 수집 완료: {len(result)}개")
-            return result
-            
-        elif response.status_code == 404:
-            logger.warning(f"⚠️ {exchange_name} 거래소를 CoinGecko에서 찾을 수 없음")
-            return []
-        else:
-            logger.error(f"❌ CoinGecko API 오류: {response.status_code}")
-            return []
-            
-    except Exception as e:
-        logger.error(f"💥 CoinGecko {exchange_name} 데이터 수집 오류: {e}")
-        return []
-
-# ----------------- 거래소 티커/페어 수집 -----------------
+# ----------------- CoinGecko API를 사용한 거래소 티커/페어 수집 -----------------
 def collect_exchange_tickers():
     delete_old_collections("completed_exchanges_")  # completed_exchanges_날짜 컬렉션만 삭제
     delete_old_documents_from_collections()  # tickers, logos 컬렉션에서 오래된 문서 삭제
     
-    # EXCLUDED_EXCHANGES에서 CoinGecko 거래소는 제외 (CoinGecko로 처리할 거래소는 항상 포함)
-    coingecko_excluded = [ex for ex in EXCLUDED_EXCHANGES if ex not in COINGECKO_EXCHANGES]
-    exchange_ids = [ex for ex in ccxt.exchanges if ex not in coingecko_excluded]
+    # CoinGecko API를 통해 상위 150개 거래소 리스트 가져오기
+    logger.info("🔄 CoinGecko API를 통해 거래소 리스트 수집 중...")
+    url = "https://api.coingecko.com/api/v3/exchanges"
+    
+    try:
+        response = requests.get(url)
+        response.raise_for_status()
+        exchanges = response.json()
+        
+        # trust_score_rank 기준으로 정렬 (낮은 순위가 상위)
+        sorted_exchanges = sorted(exchanges, key=lambda x: x.get('trust_score_rank', 999), reverse=False)
+        
+        # 상위 150개 거래소만 선택
+        top_150_exchanges = sorted_exchanges[:150]
+        logger.info(f"✅ 상위 100개 거래소 리스트 수집 완료")
+        
+    except Exception as e:
+        logger.error(f"❌ 거래소 리스트 수집 실패: {e}")
+        return [], [], []
 
-    # ----- 선택적 화이트리스트 적용 -----
-    whitelist_raw = os.getenv('EXCHANGE_WHITELIST', '').strip()
-    if whitelist_raw:
-        whitelist = [x for x in [s.strip() for s in whitelist_raw.split(',')] if x]
-        exchange_ids = [ex for ex in exchange_ids if ex in whitelist]
-
-    # ----- 샤딩 적용 (예: SHARD_COUNT=4, SHARD_INDEX=0..3) -----
-    exchange_ids = sorted(exchange_ids)
-    # Cloud Run Job 멀티태스크 자동 인식 (환경변수 미설정 시 CLOUD_RUN_TASK_* 사용)
-    shard_count = int(os.getenv('SHARD_COUNT') or os.getenv('CLOUD_RUN_TASK_COUNT', '1'))
-    shard_index = int(os.getenv('SHARD_INDEX') or os.getenv('CLOUD_RUN_TASK_INDEX', '0'))
-    if shard_count > 1:
-        exchange_ids = [ex for i, ex in enumerate(exchange_ids) if i % shard_count == shard_index]
-
-    # ----- 1회 실행 최대 처리 개수 제한 -----
-    max_exchanges = int(os.getenv('MAX_EXCHANGES_PER_RUN', '0'))
-    if max_exchanges > 0:
-        exchange_ids = exchange_ids[:max_exchanges]
-
-    logger.info(f"🎯 대상 거래소 수: {len(exchange_ids)} (shard {shard_index}/{shard_count})")
+    # ----- 샤딩 적용 (기본적으로 모든 거래소 처리) -----
+    shard_count = int(os.getenv('SHARD_COUNT', '1'))  # 기본값 1 (모든 거래소 처리)
+    shard_index = int(os.getenv('SHARD_INDEX', '0'))
+    
+    # 샤딩에 따라 처리할 거래소 선택
+    shard_exchanges = []
+    for i, exchange in enumerate(top_150_exchanges):
+        if i % shard_count == shard_index:
+            shard_exchanges.append(exchange)
+    
+    logger.info(f"🎯 처리 대상 거래소 수: {len(shard_exchanges)} (shard {shard_index}/{shard_count})")
     
     all_exchange_data = []
     completed_exchanges = []
     failed_exchanges = []
 
-    for ex_id in exchange_ids:
+    for i, exchange in enumerate(shard_exchanges):
+        exchange_id = exchange["id"]
+        exchange_name = exchange["name"]
+        trust_score_rank = exchange.get('trust_score_rank', 999)
+        
+        logger.info(f"🔄 {i+1}번째 거래소 처리 중: {exchange_id} ({exchange_name})")
+        
         try:
-            # CoinGecko로 처리할 거래소들 확인
-            if ex_id in COINGECKO_EXCHANGES:
-                # CoinGecko를 통해 거래소 데이터 수집
-                data = fetch_exchange_via_coingecko(ex_id, ex_id, tickers_collection)
-                all_exchange_data.extend(data)
-                completed_exchanges.append(ex_id)
-                
-                # 성공한 거래소 정보 저장
-                db.collection(completed_collection).document(ex_id).set({
-                    "exchange": ex_id,
-                    "method": "coingecko",
-                    "pairs_count": len(data),
-                    "timestamp": kst.strftime("%Y%m%d"),
-                    "status": "success"
+            # 거래소별 티커/페어 데이터 가져오기
+            ticker_url = f"https://api.coingecko.com/api/v3/exchanges/{exchange_id}/tickers"
+            response = requests.get(ticker_url)
+            response.raise_for_status()
+            data = response.json()
+            
+            tickers = data.get("tickers", [])
+            if not tickers:
+                logger.warning(f"⚠️ {exchange_id} 티커/페어 없음")
+                failed_exchanges.append({
+                    'exchange_id': exchange_id,
+                    'exchange_name': exchange_name,
+                    'trust_score_rank': trust_score_rank,
+                    'error': 'No tickers available',
+                    'timestamp': kst.strftime("%Y%m%d")
                 })
-                
-                logger.info(f"✅ {ex_id} 처리 완료 (CoinGecko)")
                 continue
-
-            exchange_class = getattr(ccxt, ex_id)
-            exchange = exchange_class()
-            markets = exchange.load_markets()
             
             processed_pairs = 0
-            skipped_pairs = 0
             
-            for pair, info in markets.items():
+            for ticker in tickers:
                 try:
-                    # pair가 None이거나 빈 문자열인 경우 스킵
-                    if not pair or not isinstance(pair, str):
-                        skipped_pairs += 1
+                    base = ticker.get('base', '').strip().upper()
+                    target = ticker.get('target', '').strip().upper()
+                    
+                    if not base or not target:
                         continue
                     
-                    # ":"가 포함된 심볼은 파생상품이므로 스킵 (예: "AVAX/GUSD:GUSD")
-                    if ":" in pair:
-                        skipped_pairs += 1
-                        continue
+                    # 문서 ID 생성: {exchange_id}_{base}_{target}
+                    doc_id = f"{exchange_id}_{base}_{target}"
                     
-                    # "/" 없는 심볼 보완 시도 (예: 파생상품 심볼)
-                    if "/" not in pair:
-                        base_sym = info.get('base') if info else None
-                        quote_sym = info.get('quote') if info else None
-                        
-                        # None 체크 및 문자열 변환
-                        if base_sym is not None and quote_sym is not None:
-                            try:
-                                base_sym = str(base_sym).strip().upper()
-                                quote_sym = str(quote_sym).strip().upper()
-                                if base_sym and quote_sym:
-                                    pair = f"{base_sym}/{quote_sym}"
-                                else:
-                                    skipped_pairs += 1
-                                    continue
-                            except (TypeError, AttributeError) as e:
-                                logger.warning(f"⚠️ {ex_id} 심볼 변환 오류: {pair} - {e}")
-                                skipped_pairs += 1
-                                continue
-                        else:
-                            skipped_pairs += 1
-                            continue
-                    
-                    # pair 분할 및 검증
-                    if "/" not in pair:
-                        skipped_pairs += 1
-                        continue
-                        
-                    pair_parts = pair.split("/")
-                    if len(pair_parts) != 2:
-                        skipped_pairs += 1
-                        continue
-                        
-                    ticker = pair_parts[0].strip().upper()
-                    vs_currency = pair_parts[1].strip().upper()
-                    
-                    # 빈 문자열 체크
-                    if not ticker or not vs_currency:
-                        skipped_pairs += 1
-                        continue
-                    
-                    # Firestore 문서 ID는 특수문자 제한이 있으므로 안전하게 생성
-                    doc_id = f"{ex_id}_{ticker}_{vs_currency}".replace("/", "_").replace(".", "_").replace("#", "_").replace("$", "_").replace("[", "_").replace("]", "_")
-                    
-                    # 검색용 키워드 생성 (예: "BTCUSDT" -> ["B", "BT", "BTC", "BTCU", "BTCUS", "BTCUSD", "BTCUSDT"])
-                    pair_no_slash = pair.replace("/", "")
+                    # 검색용 키워드 생성 (두 번째 문자부터 시작)
+                    pair_no_slash = f"{base}{target}"
                     keywords = [pair_no_slash[0:i+1] for i in range(1, len(pair_no_slash))]
                     
+                    # Firestore에 저장
                     db.collection(tickers_collection).document(doc_id).set({
-                        "ticker": ticker,
-                        "exchange": ex_id,
-                        "pair": pair,
-                        "vs_currency": vs_currency,
+                        "exchange_id": exchange_id,
+                        "exchange_name": exchange_name,
+                        "base": base,
+                        "target": target,
                         "keywords": keywords,
                         "timestamp": kst.strftime("%Y%m%d"),
-                        "source": "ccxt"
+                        "trust_score_rank": trust_score_rank,
+                        "source": "coingecko"
                     })
+                    
                     all_exchange_data.append({
-                        "ticker": ticker,
-                        "exchange": ex_id,
-                        "pair": pair,
-                        "vs_currency": vs_currency
+                        "exchange_id": exchange_id,
+                        "exchange_name": exchange_name,
+                        "base": base,
+                        "target": target,
+                        "trust_score_rank": trust_score_rank
                     })
                     processed_pairs += 1
                     
                 except Exception as e:
-                    logger.warning(f"⚠️ {ex_id} 페어 처리 오류: {pair} - {e}")
-                    skipped_pairs += 1
+                    logger.warning(f"⚠️ {exchange_id} 티커 처리 오류: {e}")
                     continue
             
-            logger.info(f"📊 {ex_id} 처리 통계: {processed_pairs}개 처리, {skipped_pairs}개 스킵")
+            logger.info(f"📊 {exchange_id} 처리 통계: {processed_pairs}개 티커/페어 처리")
             
-            completed_exchanges.append(ex_id)
+            completed_exchanges.append({
+                'exchange_id': exchange_id,
+                'exchange_name': exchange_name,
+                'trust_score_rank': trust_score_rank,
+                'pairs_count': processed_pairs,
+                'timestamp': kst.strftime("%Y%m%d")
+            })
             
             # 성공한 거래소 정보 저장
-            db.collection(completed_collection).document(ex_id).set({
-                "exchange": ex_id,
-                "method": "ccxt",
+            db.collection(completed_collection).document(exchange_id).set({
+                "exchange_id": exchange_id,
+                "exchange_name": exchange_name,
+                "trust_score_rank": trust_score_rank,
+                "method": "coingecko",
                 "pairs_count": processed_pairs,
-                "skipped_count": skipped_pairs,
                 "timestamp": kst.strftime("%Y%m%d"),
                 "status": "success"
             })
             
-            logger.info(f"✅ {ex_id} 처리 완료 (CCXT)")
-            time.sleep(5)
+            logger.info(f"✅ {exchange_id} 처리 완료")
             
         except Exception as e:
+            logger.error(f"❌ {exchange_id} 처리 실패: {e}")
             failed_exchanges.append({
-                'exchange': ex_id,
+                'exchange_id': exchange_id,
+                'exchange_name': exchange_name,
+                'trust_score_rank': trust_score_rank,
                 'error': str(e),
                 'timestamp': kst.strftime("%Y%m%d")
             })
-            db.collection(failed_collection).document(ex_id).set(failed_exchanges[-1])
-            logger.warning(f"⚠️ {ex_id} 실패: {e}")
-            time.sleep(5)
+            
+            # 실패한 거래소 정보 저장
+            db.collection(failed_collection).document(exchange_id).set(failed_exchanges[-1])
+        
+        # rate limit 방지
+        time.sleep(10)
+    
+    logger.info(f"✅ 거래소 데이터 수집 완료: {len(all_exchange_data)}개 티커/페어")
+    logger.info(f"✅ 성공한 거래소: {len(completed_exchanges)}개")
+    if failed_exchanges:
+        logger.warning(f"❌ 실패한 거래소: {len(failed_exchanges)}개")
     
     return all_exchange_data, completed_exchanges, failed_exchanges
 
@@ -529,7 +425,7 @@ def collect_coingecko_top_coins():
             full_name = c.get("name")
             logo_url = c.get("image")
             market_cap_rank = c.get("market_cap_rank")
-            db.collection(logos_collection).document(market_cap_rank).set({
+            db.collection(logos_collection).document(str(market_cap_rank)).set({
                 "ticker": ticker,
                 "full_name": full_name,
                 "logo_url": logo_url,
@@ -555,7 +451,7 @@ if __name__ == "__main__":
         run_mode = os.getenv('RUN_MODE', 'all').strip().lower()
 
         if run_mode == 'tickers':
-            logger.info("   거래소 티커/페어 수집 시작 (RUN_MODE=tickers)")
+            logger.info("   CoinGecko API를 통한 거래소 티커/페어 수집 시작 (RUN_MODE=tickers)")
             all_data, completed_exchanges, failed_exchanges = collect_exchange_tickers()
             logger.info(f"✅ 거래소 데이터 수집 완료: {len(all_data)}개 티커/페어")
             logger.info(f"✅ 성공한 거래소: {len(completed_exchanges)}개")
@@ -575,7 +471,7 @@ if __name__ == "__main__":
 
 
         else:
-            logger.info("   거래소 티커/페어 수집 시작 (RUN_MODE=all)")
+            logger.info("   CoinGecko API를 통한 거래소 티커/페어 수집 시작 (RUN_MODE=all)")
             all_data, completed_exchanges, failed_exchanges = collect_exchange_tickers()
             logger.info(f"✅ 거래소 데이터 수집 완료: {len(all_data)}개 티커/페어")
             logger.info(f"✅ 성공한 거래소: {len(completed_exchanges)}개")
