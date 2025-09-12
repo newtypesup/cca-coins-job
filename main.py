@@ -436,6 +436,57 @@ def collect_exchange_tickers():
     
     return all_exchange_data, completed_exchanges, failed_exchanges
 
+# ----------------- logos 컬렉션에서 기존 문서 삭제 -----------------
+def delete_existing_logos():
+    """logos 컬렉션에서 기존 문서들을 모두 삭제"""
+    logger.info("🗑️ logos 컬렉션에서 기존 문서 삭제 시작")
+    
+    try:
+        collection_ref = db.collection(logos_collection)
+        deleted_count = 0
+        batch = db.batch()
+        batch_size = 0
+        max_batch_size = 500  # Firestore 배치 제한
+        
+        # 컬렉션의 모든 문서를 스트림으로 가져와서 삭제
+        for doc in collection_ref.stream():
+            batch.delete(doc.reference)
+            deleted_count += 1
+            batch_size += 1
+            
+            # 배치 크기 제한에 도달하면 커밋
+            if batch_size >= max_batch_size:
+                batch.commit()
+                logger.info(f"🔄 logos 배치 삭제 진행: {deleted_count}개 문서")
+                batch = db.batch()
+                batch_size = 0
+        
+        # 남은 문서들 커밋
+        if batch_size > 0:
+            batch.commit()
+        
+        logger.info(f"✅ logos 컬렉션에서 기존 문서 삭제 완료: {deleted_count}개")
+        return deleted_count
+        
+    except Exception as e:
+        logger.error(f"❌ logos 컬렉션 문서 삭제 실패: {e}")
+        # 개별 문서 삭제로 폴백 시도
+        try:
+            logger.info(f"🔄 logos 개별 문서 삭제로 폴백 시도")
+            collection_ref = db.collection(logos_collection)
+            fallback_deleted = 0
+            
+            for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
+                doc.reference.delete()
+                fallback_deleted += 1
+            
+            logger.info(f"✅ logos 폴백 삭제 성공: {fallback_deleted}개")
+            return fallback_deleted
+            
+        except Exception as fallback_error:
+            logger.error(f"❌ logos 폴백 삭제도 실패: {fallback_error}")
+            return 0
+
 # ----------------- CoinGecko 데이터 재시도 호출 -----------------
 def get_with_retry(url, params, retries=5, backoff_factor=2, initial_delay=1):
     delay = initial_delay
@@ -455,7 +506,9 @@ def get_with_retry(url, params, retries=5, backoff_factor=2, initial_delay=1):
 
 # ----------------- CoinGecko 상위 2000개 코인 수집 -----------------
 def collect_coingecko_top_coins():
-    # logos 컬렉션에서 오래된 문서 삭제는 collect_exchange_tickers()에서 이미 처리됨
+    # logos 컬렉션에서 기존 문서들을 모두 삭제
+    delete_existing_logos()
+    
     url_cg = "https://api.coingecko.com/api/v3/coins/markets"
     params_cg = {
         "vs_currency": "usd",
@@ -476,7 +529,7 @@ def collect_coingecko_top_coins():
             full_name = c.get("name")
             logo_url = c.get("image")
             market_cap_rank = c.get("market_cap_rank")
-            db.collection(logos_collection).document(ticker).set({
+            db.collection(logos_collection).document(market_cap_rank).set({
                 "ticker": ticker,
                 "full_name": full_name,
                 "logo_url": logo_url,
