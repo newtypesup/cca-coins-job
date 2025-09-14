@@ -31,11 +31,11 @@ else:
     raise ValueError("Firebase 서비스 계정 키를 찾을 수 없습니다. FIREBASE_SERVICE_ACCOUNT_JSON 환경변수 또는 /secrets/SERVICE_ACCOUNT_KEY 파일을 확인해주세요.")
 
 # ----------------- CoinGecko API 설정 -----------------
-# CoinGecko API를 사용하여 상위 150개 거래소 처리   
+# CoinGecko API를 사용하여 상위 100개 거래소 처리   
 # ----------------- 컬렉션 이름과 날짜 -----------------
 today_str = kst.strftime("%Y%m%d")
 tickers_collection = "tickers"  # 날짜 제거, 단일 컬렉션 사용
-logos_collection = "logos"      # 날짜 제거, 단일 컬렉션 사용
+coins_collection = "coins"      # 날짜 제거, 단일 컬렉션 사용
 failed_collection = f"failed_exchanges_{today_str}"
 completed_collection = f"completed_exchanges_{today_str}"
 
@@ -55,8 +55,8 @@ def delete_old_collections(prefix):
     for col in collections:
         col_id = col.id
         if col_id.startswith(prefix):
-            # tickers, logos 컬렉션은 삭제하지 않음
-            if col_id in ['tickers', 'logos']:
+            # tickers, coins 컬렉션은 삭제하지 않음
+            if col_id in ['tickers', 'coins']:
                 continue
                 
             # 날짜 부분 추출 (예: failed_exchanges_20250904 -> 20250904)
@@ -111,12 +111,12 @@ def delete_old_collections(prefix):
 
 # ----------------- tickers, logos 컬렉션에서 오래된 문서 삭제 -----------------
 def delete_old_documents_from_collections():
-    """tickers, logos 컬렉션에서 timestamp 필드가 3일 전 이전인 문서들을 삭제"""
+    """tickers, coins 컬렉션에서 timestamp 필드가 3일 전 이전인 문서들을 삭제"""
     cutoff_date = kst - timedelta(days=3)  # 3일 전
     cutoff_str = cutoff_date.strftime("%Y%m%d")
-    logger.info(f"🗑️ tickers, logos 컬렉션에서 오래된 문서 삭제 시작 (cutoff: {cutoff_str})")
+    logger.info(f"🗑️ tickers, coins 컬렉션에서 오래된 문서 삭제 시작 (cutoff: {cutoff_str})")
     
-    collections_to_clean = ['tickers', 'logos']
+    collections_to_clean = ['tickers', 'coins']
     total_deleted = 0
     
     for collection_name in collections_to_clean:
@@ -174,29 +174,62 @@ def delete_old_documents_from_collections():
             except Exception as fallback_error:
                 logger.error(f"❌ {collection_name} 폴백 삭제도 실패: {fallback_error}")
     
-    logger.info(f"✅ tickers, logos 컬렉션 오래된 문서 정리 완료: 총 {total_deleted}개 삭제")
+    logger.info(f"✅ tickers, coins 컬렉션 오래된 문서 정리 완료: 총 {total_deleted}개 삭제")
 
 
 # ----------------- CoinGecko API를 사용한 거래소 티커/페어 수집 -----------------
 def collect_exchange_tickers():
     delete_old_collections("completed_exchanges_")  # completed_exchanges_날짜 컬렉션만 삭제
-    delete_old_documents_from_collections()  # tickers, logos 컬렉션에서 오래된 문서 삭제
+    delete_old_documents_from_collections()  # tickers, coins 컬렉션에서 오래된 문서 삭제
     
-    # CoinGecko API를 통해 상위 150개 거래소 리스트 가져오기
+    # CoinGecko API를 통해 상위 100개 거래소 리스트 가져오기
     logger.info("🔄 CoinGecko API를 통해 거래소 리스트 수집 중...")
-    url = "https://api.coingecko.com/api/v3/exchanges"
+    url = "https://api.coingecko.com/api/v3/exchanges?per_page=200&page=1"
     
     try:
         response = requests.get(url)
         response.raise_for_status()
         exchanges = response.json()
+        logger.info(f"📊 API에서 총 {len(exchanges)}개 거래소 수집")
         
         # trust_score_rank 기준으로 정렬 (낮은 순위가 상위)
-        sorted_exchanges = sorted(exchanges, key=lambda x: x.get('trust_score_rank', 999), reverse=False)
+        # trust_score_rank가 None인 경우 999로 처리
+        sorted_exchanges = sorted(exchanges, key=lambda x: x.get('trust_score_rank') or 999, reverse=False)
         
-        # 상위 150개 거래소만 선택
-        top_150_exchanges = sorted_exchanges[:150]
-        logger.info(f"✅ 상위 100개 거래소 리스트 수집 완료")
+        # country가 null인 거래소는 제외하되, kucoin은 예외로 포함
+        filtered_exchanges = []
+        excluded_count = 0
+        kucoin_included = False
+        
+        for exchange in sorted_exchanges:
+            country = exchange.get('country')
+            exchange_id = exchange.get('id')
+            
+            # country가 null이 아니거나, kucoin인 경우만 포함
+            if country is not None or exchange_id == 'kucoin':
+                filtered_exchanges.append(exchange)
+                if exchange_id == 'kucoin':
+                    kucoin_included = True
+            else:
+                excluded_count += 1
+        
+        logger.info(f"🔍 필터링 결과: {len(filtered_exchanges)}개 거래소 포함, {excluded_count}개 제외")
+        if kucoin_included:
+            logger.info("✅ kucoin 거래소 포함됨")
+        else:
+            logger.warning("⚠️ kucoin 거래소가 필터링에서 제외됨")
+        
+        # 상위 100개 거래소만 선택 (필터링된 결과에서)
+        top_100_exchanges = filtered_exchanges[:100]
+        
+        if len(top_100_exchanges) < 100:
+            logger.warning(f"⚠️ 필터링 후 거래소 수가 부족: {len(top_100_exchanges)}개 (목표: 100개)")
+        
+        # trust_score_rank를 1부터 순차적으로 재부여
+        for i, exchange in enumerate(top_100_exchanges):
+            exchange['trust_score_rank'] = i + 1
+        
+        logger.info(f"✅ 상위 {len(top_100_exchanges)}개 거래소 리스트 수집 완료 (country 필터링 적용)")
         
     except Exception as e:
         logger.error(f"❌ 거래소 리스트 수집 실패: {e}")
@@ -208,7 +241,7 @@ def collect_exchange_tickers():
     
     # 샤딩에 따라 처리할 거래소 선택
     shard_exchanges = []
-    for i, exchange in enumerate(top_150_exchanges):
+    for i, exchange in enumerate(top_100_exchanges):
         if i % shard_count == shard_index:
             shard_exchanges.append(exchange)
     
@@ -222,6 +255,9 @@ def collect_exchange_tickers():
         exchange_id = exchange["id"]
         exchange_name = exchange["name"]
         trust_score_rank = exchange.get('trust_score_rank', 999)
+        exchange_image = exchange.get('image', '')
+        exchange_url = exchange.get('url', '')
+        exchange_country = exchange.get('country', '')
         
         logger.info(f"🔄 {i+1}번째 거래소 처리 중: {exchange_id} ({exchange_name})")
         
@@ -238,6 +274,9 @@ def collect_exchange_tickers():
                 failed_exchanges.append({
                     'exchange_id': exchange_id,
                     'exchange_name': exchange_name,
+                    'exchange_image': exchange_image,
+                    'exchange_url': exchange_url,
+                    'exchange_country': exchange_country,
                     'trust_score_rank': trust_score_rank,
                     'error': 'No tickers available',
                     'timestamp': kst.strftime("%Y%m%d")
@@ -250,6 +289,7 @@ def collect_exchange_tickers():
                 try:
                     base = ticker.get('base', '').strip().upper()
                     target = ticker.get('target', '').strip().upper()
+                    coin_id = ticker.get('coin_id', '')
                     
                     if not base or not target:
                         continue
@@ -257,16 +297,20 @@ def collect_exchange_tickers():
                     # 문서 ID 생성: {exchange_id}_{base}_{target}
                     doc_id = f"{exchange_id}_{base}_{target}"
                     
-                    # 검색용 키워드 생성 (두 번째 문자부터 시작)
+                    # 검색용 키워드 생성 (첫 번째 문자부터 시작)
                     pair_no_slash = f"{base}{target}"
-                    keywords = [pair_no_slash[0:i+1] for i in range(1, len(pair_no_slash))]
+                    keywords = [pair_no_slash[0:i+1] for i in range(len(pair_no_slash))]
                     
                     # Firestore에 저장
                     db.collection(tickers_collection).document(doc_id).set({
                         "exchange_id": exchange_id,
                         "exchange_name": exchange_name,
+                        "exchange_image": exchange_image,
+                        "exchange_url": exchange_url,
+                        "exchange_country": exchange_country,
                         "base": base,
                         "target": target,
+                        "coin_id": coin_id,
                         "keywords": keywords,
                         "timestamp": kst.strftime("%Y%m%d"),
                         "trust_score_rank": trust_score_rank,
@@ -276,8 +320,12 @@ def collect_exchange_tickers():
                     all_exchange_data.append({
                         "exchange_id": exchange_id,
                         "exchange_name": exchange_name,
+                        "exchange_image": exchange_image,
+                        "exchange_url": exchange_url,
+                        "exchange_country": exchange_country,
                         "base": base,
                         "target": target,
+                        "coin_id": coin_id,
                         "trust_score_rank": trust_score_rank
                     })
                     processed_pairs += 1
@@ -291,6 +339,9 @@ def collect_exchange_tickers():
             completed_exchanges.append({
                 'exchange_id': exchange_id,
                 'exchange_name': exchange_name,
+                'exchange_image': exchange_image,
+                'exchange_url': exchange_url,
+                'exchange_country': exchange_country,
                 'trust_score_rank': trust_score_rank,
                 'pairs_count': processed_pairs,
                 'timestamp': kst.strftime("%Y%m%d")
@@ -300,6 +351,9 @@ def collect_exchange_tickers():
             db.collection(completed_collection).document(exchange_id).set({
                 "exchange_id": exchange_id,
                 "exchange_name": exchange_name,
+                "exchange_image": exchange_image,
+                "exchange_url": exchange_url,
+                "exchange_country": exchange_country,
                 "trust_score_rank": trust_score_rank,
                 "method": "coingecko",
                 "pairs_count": processed_pairs,
@@ -314,6 +368,9 @@ def collect_exchange_tickers():
             failed_exchanges.append({
                 'exchange_id': exchange_id,
                 'exchange_name': exchange_name,
+                'exchange_image': exchange_image,
+                'exchange_url': exchange_url,
+                'exchange_country': exchange_country,
                 'trust_score_rank': trust_score_rank,
                 'error': str(e),
                 'timestamp': kst.strftime("%Y%m%d")
@@ -332,13 +389,13 @@ def collect_exchange_tickers():
     
     return all_exchange_data, completed_exchanges, failed_exchanges
 
-# ----------------- logos 컬렉션에서 기존 문서 삭제 -----------------
-def delete_existing_logos():
-    """logos 컬렉션에서 기존 문서들을 모두 삭제"""
-    logger.info("🗑️ logos 컬렉션에서 기존 문서 삭제 시작")
+# ----------------- coins 컬렉션에서 기존 문서 삭제 -----------------
+def delete_existing_coins():
+    """coins 컬렉션에서 기존 문서들을 모두 삭제"""
+    logger.info("🗑️ coins 컬렉션에서 기존 문서 삭제 시작")
     
     try:
-        collection_ref = db.collection(logos_collection)
+        collection_ref = db.collection(coins_collection)
         deleted_count = 0
         batch = db.batch()
         batch_size = 0
@@ -353,7 +410,7 @@ def delete_existing_logos():
             # 배치 크기 제한에 도달하면 커밋
             if batch_size >= max_batch_size:
                 batch.commit()
-                logger.info(f"🔄 logos 배치 삭제 진행: {deleted_count}개 문서")
+                logger.info(f"🔄 coins 배치 삭제 진행: {deleted_count}개 문서")
                 batch = db.batch()
                 batch_size = 0
         
@@ -361,26 +418,26 @@ def delete_existing_logos():
         if batch_size > 0:
             batch.commit()
         
-        logger.info(f"✅ logos 컬렉션에서 기존 문서 삭제 완료: {deleted_count}개")
+        logger.info(f"✅ coins 컬렉션에서 기존 문서 삭제 완료: {deleted_count}개")
         return deleted_count
         
     except Exception as e:
-        logger.error(f"❌ logos 컬렉션 문서 삭제 실패: {e}")
+        logger.error(f"❌ coins 컬렉션 문서 삭제 실패: {e}")
         # 개별 문서 삭제로 폴백 시도
         try:
-            logger.info(f"🔄 logos 개별 문서 삭제로 폴백 시도")
-            collection_ref = db.collection(logos_collection)
+            logger.info(f"🔄 coins 개별 문서 삭제로 폴백 시도")
+            collection_ref = db.collection(coins_collection)
             fallback_deleted = 0
             
             for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
                 doc.reference.delete()
                 fallback_deleted += 1
             
-            logger.info(f"✅ logos 폴백 삭제 성공: {fallback_deleted}개")
+            logger.info(f"✅ coins 폴백 삭제 성공: {fallback_deleted}개")
             return fallback_deleted
             
         except Exception as fallback_error:
-            logger.error(f"❌ logos 폴백 삭제도 실패: {fallback_error}")
+            logger.error(f"❌ coins 폴백 삭제도 실패: {fallback_error}")
             return 0
 
 # ----------------- CoinGecko 데이터 재시도 호출 -----------------
@@ -402,8 +459,8 @@ def get_with_retry(url, params, retries=5, backoff_factor=2, initial_delay=1):
 
 # ----------------- CoinGecko 상위 2000개 코인 수집 -----------------
 def collect_coingecko_top_coins():
-    # logos 컬렉션에서 기존 문서들을 모두 삭제
-    delete_existing_logos()
+    # coins 컬렉션에서 기존 문서들을 모두 삭제
+    delete_existing_coins()
     
     url_cg = "https://api.coingecko.com/api/v3/coins/markets"
     params_cg = {
@@ -421,23 +478,26 @@ def collect_coingecko_top_coins():
         if not data:
             break
         for c in data:
-            ticker = c.get("symbol", "").upper()
-            full_name = c.get("name")
-            logo_url = c.get("image")
+            # market_cap_rank를 4자리 숫자 형식의 문서 ID로 사용 (0001~2000)
             market_cap_rank = c.get("market_cap_rank")
-            db.collection(logos_collection).document(str(market_cap_rank)).set({
-                "ticker": ticker,
-                "full_name": full_name,
-                "logo_url": logo_url,
-                "market_cap_rank": market_cap_rank,
-                "timestamp": kst.strftime("%Y%m%d")
-            })
-            coins_list.append({
-                "ticker": ticker,
-                "full_name": full_name,
-                "logo_url": logo_url,
-                "market_cap_rank": market_cap_rank
-            })
+            if market_cap_rank:
+                # 모든 필드를 그대로 저장 (timestamp만 추가)
+                coin_data = dict(c)  # 원본 데이터 복사
+                coin_data["timestamp"] = kst.strftime("%Y%m%d")
+                
+                # 4자리 숫자 형식으로 문서 ID 생성
+                doc_id = f"{market_cap_rank:04d}"
+                # Firestore에 저장
+                db.collection(coins_collection).document(str(doc_id)).set(coin_data)
+                
+                # 리스트에도 추가 (기존 호환성을 위해)
+                coins_list.append({
+                    "id": c.get("id"),
+                    "ticker": c.get("symbol", "").upper(),
+                    "full_name": c.get("name"),
+                    "logo_url": c.get("image"),
+                    "market_cap_rank": market_cap_rank
+                })
         logger.info(f"✅ Page {page} 처리 완료")
         time.sleep(10)
         
@@ -458,15 +518,15 @@ if __name__ == "__main__":
             if failed_exchanges:
                 logger.warning(f"❌ 실패한 거래소: {len(failed_exchanges)}개")
 
-        elif run_mode == 'coingecko':
-            logger.info("   CoinGecko 상위 2000개 코인 수집 시작 (RUN_MODE=coingecko)")
+        elif run_mode == 'coins':
+            logger.info("   CoinGecko 상위 2000개 코인 수집 시작 (RUN_MODE=coins)")
             df_cg = collect_coingecko_top_coins()
-            logger.info(f"✅ CoinGecko 로고 데이터 수집 완료: {len(df_cg)}개 코인")
+            logger.info(f"✅ CoinGecko 코인 데이터 수집 완료: {len(df_cg)}개 코인")
 
         elif run_mode == 'cleanup':
             logger.info("   오래된 컬렉션 정리 시작 (RUN_MODE=cleanup)")
             delete_old_collections("completed_exchanges_")  # completed_exchanges_날짜 컬렉션만 삭제
-            delete_old_documents_from_collections()  # tickers, logos 컬렉션에서 오래된 문서 삭제
+            delete_old_documents_from_collections()  # tickers, coins 컬렉션에서 오래된 문서 삭제
             logger.info("✅ 오래된 컬렉션 정리 완료")
 
 
@@ -480,7 +540,7 @@ if __name__ == "__main__":
 
             logger.info("   CoinGecko 상위 2000개 코인 수집 시작")
             df_cg = collect_coingecko_top_coins()
-            logger.info(f"✅ CoinGecko 로고 데이터 수집 완료: {len(df_cg)}개 코인")
+            logger.info(f"✅ CoinGecko 코인 데이터 수집 완료: {len(df_cg)}개 코인")
 
         end_time = time.perf_counter()
         logger.info(f"✅ 실행 완료 (mode={run_mode})")
