@@ -310,6 +310,7 @@ def collect_exchange_tickers():
                         "exchange_country": exchange_country,
                         "base": base,
                         "target": target,
+                        "pair": f"{base}/{target}",
                         "coin_id": coin_id,
                         "keywords": keywords,
                         "timestamp": kst.strftime("%Y%m%d"),
@@ -325,6 +326,7 @@ def collect_exchange_tickers():
                         "exchange_country": exchange_country,
                         "base": base,
                         "target": target,
+                        "pair": f"{base}/{target}",
                         "coin_id": coin_id,
                         "trust_score_rank": trust_score_rank
                     })
