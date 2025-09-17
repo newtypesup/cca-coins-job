@@ -45,7 +45,7 @@ coins_collection = "coins"      # 날짜 제거, 단일 컬렉션 사용
 failed_collection = f"failed_exchanges_{today_str}"
 completed_collection = f"completed_exchanges_{today_str}"
 batch_status_collection = "batch_status"
-batch_status_doc = "daily_batch"
+batch_status_doc = "weekly_batch"
 
 # ----------------- 배치 상태 관리 함수들 -----------------
 def update_batch_status(batch_type, status, error_message=None):
@@ -55,45 +55,45 @@ def update_batch_status(batch_type, status, error_message=None):
         
         if status == "start":
             if batch_type == "tickers":
-                doc_ref.update({
+                doc_ref.set({
                     "new_tickers": False,
                     "last_updated": kst.isoformat()
-                })
+                }, merge=True)
             elif batch_type == "coins":
-                doc_ref.update({
+                doc_ref.set({
                     "new_coins": False,
                     "last_updated": kst.isoformat()
-                })
+                }, merge=True)
             elif batch_type == "cleanup":
-                doc_ref.update({
+                doc_ref.set({
                     "last_updated": kst.isoformat()
-                })
+                }, merge=True)
                 
         elif status == "success":
             if batch_type == "tickers":
-                doc_ref.update({
+                doc_ref.set({
                     "new_tickers": True,
                     "tickers_version": today_str,
                     "last_updated": kst.isoformat()
-                })
+                }, merge=True)
             elif batch_type == "coins":
-                doc_ref.update({
+                doc_ref.set({
                     "new_coins": True,
                     "coins_version": today_str,
                     "last_updated": kst.isoformat()
-                })
+                }, merge=True)
             elif batch_type == "cleanup":
-                doc_ref.update({
+                doc_ref.set({
                     "cleanup_date": today_str,
                     "last_updated": kst.isoformat()
-                })
+                }, merge=True)
                 
         elif status == "error":
             error_data = {
                 "last_updated": kst.isoformat(),
                 f"{batch_type}_error": error_message or "Unknown error"
             }
-            doc_ref.update(error_data)
+            doc_ref.set(error_data, merge=True)
             
         logger.info(f"📊 배치 상태 업데이트: {batch_type} - {status}")
         
@@ -102,8 +102,8 @@ def update_batch_status(batch_type, status, error_message=None):
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
-    # 모든 컬렉션을 7일 전부터 삭제
-    cutoff_date = kst - timedelta(days=7)  # 7일 전
+    # 모든 컬렉션을 14일 전부터 삭제
+    cutoff_date = kst - timedelta(days=14)  # 14일 전
     cutoff_str = cutoff_date.strftime("%Y%m%d")
     logger.info(f"🗑️ 오래된 컬렉션 정리 시작 (prefix: {prefix}, cutoff: {cutoff_str})")
     
@@ -169,8 +169,8 @@ def delete_old_collections(prefix):
 
 # ----------------- tickers, coins 컬렉션에서 오래된 문서 삭제 -----------------
 def delete_old_documents_from_collections():
-    """tickers, coins 컬렉션에서 timestamp 필드가 7일 전 이전인 문서들을 삭제"""
-    cutoff_date = kst - timedelta(days=7)  # 7일 전
+    """tickers, coins 컬렉션에서 timestamp 필드가 14일 전 이전인 문서들을 삭제"""
+    cutoff_date = kst - timedelta(days=14)  # 14일 전
     cutoff_str = cutoff_date.strftime("%Y%m%d")
     logger.info(f"🗑️ tickers, coins 컬렉션에서 오래된 문서 삭제 시작 (cutoff: {cutoff_str})")
     
@@ -463,10 +463,12 @@ def collect_exchange_tickers():
         update_batch_status("tickers", "error", str(e))
         raise
 
-# ----------------- coins 컬렉션에서 기존 문서 삭제 -----------------
-def delete_existing_coins():
-    """coins 컬렉션에서 기존 문서들을 모두 삭제"""
-    logger.info("🗑️ coins 컬렉션에서 기존 문서 삭제 시작")
+# ----------------- coins 컬렉션에서 오래된 문서 삭제 -----------------
+def delete_old_coins():
+    """coins 컬렉션에서 timestamp 필드가 14일 전 이전인 문서들을 삭제"""
+    cutoff_date = kst - timedelta(days=14)  # 14일 전
+    cutoff_str = cutoff_date.strftime("%Y%m%d")
+    logger.info(f"🗑️ coins 컬렉션에서 오래된 문서 삭제 시작 (cutoff: {cutoff_str})")
     
     try:
         collection_ref = db.collection(coins_collection)
@@ -475,24 +477,29 @@ def delete_existing_coins():
         batch_size = 0
         max_batch_size = 500  # Firestore 배치 제한
         
-        # 컬렉션의 모든 문서를 스트림으로 가져와서 삭제
+        # 컬렉션의 모든 문서를 스트림으로 가져와서 timestamp 확인
         for doc in collection_ref.stream():
-            batch.delete(doc.reference)
-            deleted_count += 1
-            batch_size += 1
+            doc_data = doc.to_dict()
+            doc_timestamp = doc_data.get('timestamp', '')
             
-            # 배치 크기 제한에 도달하면 커밋
-            if batch_size >= max_batch_size:
-                batch.commit()
-                logger.info(f"🔄 coins 배치 삭제 진행: {deleted_count}개 문서")
-                batch = db.batch()
-                batch_size = 0
+            # timestamp가 cutoff 날짜보다 이전이면 삭제 대상
+            if doc_timestamp and doc_timestamp <= cutoff_str:
+                batch.delete(doc.reference)
+                deleted_count += 1
+                batch_size += 1
+                
+                # 배치 크기 제한에 도달하면 커밋
+                if batch_size >= max_batch_size:
+                    batch.commit()
+                    logger.info(f"🔄 coins 배치 삭제 진행: {deleted_count}개 문서")
+                    batch = db.batch()
+                    batch_size = 0
         
         # 남은 문서들 커밋
         if batch_size > 0:
             batch.commit()
         
-        logger.info(f"✅ coins 컬렉션에서 기존 문서 삭제 완료: {deleted_count}개")
+        logger.info(f"✅ coins 컬렉션에서 오래된 문서 삭제 완료: {deleted_count}개")
         return deleted_count
         
     except Exception as e:
@@ -504,8 +511,12 @@ def delete_existing_coins():
             fallback_deleted = 0
             
             for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
-                doc.reference.delete()
-                fallback_deleted += 1
+                doc_data = doc.to_dict()
+                doc_timestamp = doc_data.get('timestamp', '')
+                
+                if doc_timestamp and doc_timestamp < cutoff_str:
+                    doc.reference.delete()
+                    fallback_deleted += 1
             
             logger.info(f"✅ coins 폴백 삭제 성공: {fallback_deleted}개")
             return fallback_deleted
@@ -537,8 +548,8 @@ def collect_coingecko_top_coins():
     update_batch_status("coins", "start")
     
     try:
-        # coins 컬렉션에서 기존 문서들을 모두 삭제
-        delete_existing_coins()
+        # coins 컬렉션에서 오래된 문서들을 삭제 (14일 이전)
+        delete_old_coins()
         
         url_cg = "https://api.coingecko.com/api/v3/coins/markets"
         params_cg = {
