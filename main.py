@@ -507,13 +507,28 @@ def collect_exchange_tickers():
     # 성공적으로 완료된 경우에만 batch_status 업데이트
     if len(completed_exchanges) > 0:
         try:
+            # 총 페이징 수집 완료 수 계산
+            total_pages_collected = 0
+            for exchange in completed_exchanges:
+                pairs_count = exchange.get('pairs_count', 0)
+                # 페이지당 평균 100개 티커로 가정하여 페이지 수 추정
+                estimated_pages = (pairs_count + 99) // 100  # 올림 계산
+                total_pages_collected += estimated_pages
+            
             batch_status_ref = db.collection('batch_status').document('weekly_batch')
             batch_status_ref.set({
                 "new_tickers": True,
                 "tickers_version": kst.strftime("%Y%m%d"),
+                "completed_exchanges_count": len(completed_exchanges),
+                "total_pages_collected": total_pages_collected,
+                "total_tickers_collected": len(all_exchange_data),
+                "failed_exchanges_count": len(failed_exchanges),
                 "last_updated": kst.isoformat()
             }, merge=True)
-            logger.info(f"✅ batch_status tickers_version 업데이트: {kst.strftime('%Y%m%d')} (성공: {len(completed_exchanges)}개)")
+            logger.info(f"✅ batch_status tickers 업데이트: {kst.strftime('%Y%m%d')}")
+            logger.info(f"📊 수집 통계 - 성공: {len(completed_exchanges)}개 거래소, {total_pages_collected}개 페이지, {len(all_exchange_data)}개 티커")
+            if len(failed_exchanges) > 0:
+                logger.info(f"❌ 실패: {len(failed_exchanges)}개 거래소/페이지")
         except Exception as e:
             logger.error(f"❌ batch_status 업데이트 실패: {e}")
     else:
