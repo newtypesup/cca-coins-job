@@ -277,8 +277,9 @@ def collect_exchange_tickers():
             all_tickers = []
             page = 1
             max_pages = 50  # 대형 거래소를 고려하여 충분히 많은 페이지 시도
+            exchange_collection_completed = False
             
-            while page <= max_pages:
+            while page <= max_pages and not exchange_collection_completed:
                 ticker_url = f"https://api.coingecko.com/api/v3/exchanges/{exchange_id}/tickers?page={page}"
                 logger.info(f"🔄 {exchange_id} 페이지 {page} 수집 중...")
                 
@@ -298,7 +299,8 @@ def collect_exchange_tickers():
                         
                         page_tickers = data.get("tickers", [])
                         if not page_tickers:
-                            logger.info(f"📄 {exchange_id} 페이지 {page}에서 더 이상 티커 없음")
+                            logger.info(f"📄 {exchange_id} 페이지 {page}에서 더 이상 티커 없음 - 거래소 수집 완료")
+                            exchange_collection_completed = True
                             page_success = True
                             break
                         
@@ -307,7 +309,8 @@ def collect_exchange_tickers():
                         
                         # 마지막 페이지인지 확인 (페이지당 최대 100개이므로 100개 미만이면 마지막 페이지)
                         if len(page_tickers) < 100:
-                            logger.info(f"📄 {exchange_id} 마지막 페이지 도달 (페이지 {page})")
+                            logger.info(f"📄 {exchange_id} 마지막 페이지 도달 (페이지 {page}, {len(page_tickers)}개) - 거래소 수집 완료")
+                            exchange_collection_completed = True
                             page_success = True
                             break
                         
@@ -315,7 +318,7 @@ def collect_exchange_tickers():
                         page += 1
                         
                         # 페이지 간 15초 대기
-                        if page <= max_pages:
+                        if page <= max_pages and not exchange_collection_completed:
                             time.sleep(15)
                             
                             # 5페이지마다 70초 추가 대기 (rate limit 방지)
@@ -351,15 +354,9 @@ def collect_exchange_tickers():
                             # Firestore에 저장
                             db.collection(failed_collection).document(f"{exchange_id}_page_{page}").set(failed_page_data)
                             
-                            # 페이지 건너뛰기
-                            page += 1
-                            if page <= max_pages:
-                                time.sleep(15)
-                                
-                                # 5페이지마다 70초 추가 대기 (rate limit 방지)
-                                if page % 5 == 0:
-                                    logger.info(f"⏳ {exchange_id} 5페이지 완료, 70초 대기 중...")
-                                    time.sleep(70)
+                            # 재시도 실패 시 해당 거래소 수집 중단하고 다음 거래소로 넘어감
+                            logger.error(f"❌ {exchange_id} 페이지 {page} 재시도 실패로 인해 거래소 수집 중단")
+                            exchange_collection_completed = True
                             break
             
             if not all_tickers:
