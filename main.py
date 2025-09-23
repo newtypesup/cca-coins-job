@@ -230,17 +230,19 @@ def collect_exchange_tickers():
         else:
             logger.warning("⚠️ kucoin 거래소가 필터링에서 제외됨")
         
-        # 상위 100개 거래소만 선택 (필터링된 결과에서)
-        top_100_exchanges = filtered_exchanges[:100]
+        # 테스트용: binance만 선택
+        test_exchanges = ['binance']
+        top_100_exchanges = [ex for ex in filtered_exchanges if ex.get('id') in test_exchanges]
         
-        if len(top_100_exchanges) < 100:
-            logger.warning(f"⚠️ 필터링 후 거래소 수가 부족: {len(top_100_exchanges)}개 (목표: 100개)")
+        if len(top_100_exchanges) == 0:
+            logger.error(f"❌ 테스트 거래소를 찾을 수 없음: {test_exchanges}")
+            return [], [], []
         
         # trust_score_rank를 1부터 순차적으로 재부여
         for i, exchange in enumerate(top_100_exchanges):
             exchange['trust_score_rank'] = i + 1
         
-        logger.info(f"✅ 상위 {len(top_100_exchanges)}개 거래소 리스트 수집 완료 (country 필터링 적용)")
+        logger.info(f"✅ 테스트용 {len(top_100_exchanges)}개 거래소 리스트 수집 완료: {[ex.get('id') for ex in top_100_exchanges]}")
         
     except Exception as e:
         logger.error(f"❌ 거래소 리스트 수집 실패: {e}")
