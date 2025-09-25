@@ -181,7 +181,7 @@ def delete_old_documents_from_collections():
 def collect_exchange_tickers():
     # 작업 시작 시 new_tickers만 false로 설정 (기존 필드 유지)
     try:
-        batch_status_ref = db.collection('batch_status').document('weekly_batch')
+        batch_status_ref = db.collection('status').document('batch')
         batch_status_ref.set({
             "new_tickers": False,
             "last_updated": kst.isoformat()
@@ -230,8 +230,8 @@ def collect_exchange_tickers():
         else:
             logger.warning("⚠️ kucoin 거래소가 필터링에서 제외됨")
         
-        # 테스트용: binance만 선택
-        test_exchanges = ['binance']
+        # 테스트용: binance, kucoin만 선택
+        test_exchanges = ['binance', 'kucoin']
         top_100_exchanges = [ex for ex in filtered_exchanges if ex.get('id') in test_exchanges]
         
         if len(top_100_exchanges) == 0:
@@ -514,7 +514,7 @@ def collect_exchange_tickers():
                 estimated_pages = (pairs_count + 99) // 100  # 올림 계산
                 total_pages_collected += estimated_pages
             
-            batch_status_ref = db.collection('batch_status').document('weekly_batch')
+            batch_status_ref = db.collection('status').document('batch')
             batch_status_ref.set({
                 "new_tickers": True,
                 "tickers_version": kst.strftime("%Y%m%d"),
@@ -607,7 +607,7 @@ def get_with_retry(url, params, retries=5, backoff_factor=2, initial_delay=1):
 def collect_coingecko_top_coins():
     # 작업 시작 시 new_coins만 false로 설정 (기존 필드 유지)
     try:
-        batch_status_ref = db.collection('batch_status').document('weekly_batch')
+        batch_status_ref = db.collection('status').document('batch')
         batch_status_ref.set({
             "new_coins": False,
             "last_updated": kst.isoformat()
@@ -673,7 +673,7 @@ def collect_coingecko_top_coins():
     # 성공적으로 완료된 경우에만 batch_status 업데이트
     if processed_count > 0:
         try:
-            batch_status_ref = db.collection('batch_status').document('weekly_batch')
+            batch_status_ref = db.collection('status').document('batch')
             batch_status_ref.set({
                 "new_coins": True,
                 "coins_version": kst.strftime("%Y%m%d"),
@@ -712,7 +712,7 @@ if __name__ == "__main__":
             
             # cleanup 작업 시작 시 batch_status 업데이트
             try:
-                batch_status_ref = db.collection('batch_status').document('weekly_batch')
+                batch_status_ref = db.collection('status').document('batch')
                 batch_status_ref.set({
                     "last_updated": kst.isoformat()
                 }, merge=True)
@@ -726,7 +726,7 @@ if __name__ == "__main__":
             
             # cleanup 작업 성공 시 batch_status 업데이트
             try:
-                batch_status_ref = db.collection('batch_status').document('weekly_batch')
+                batch_status_ref = db.collection('status').document('batch')
                 batch_status_ref.set({
                     "cleanup_date": kst.strftime("%Y%m%d"),
                     "last_updated": kst.isoformat()
