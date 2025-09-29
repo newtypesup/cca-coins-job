@@ -230,8 +230,15 @@ def collect_exchange_tickers():
         else:
             logger.warning("⚠️ kucoin 거래소가 필터링에서 제외됨")
         
-        # 테스트용: binance, kucoin만 선택
-        test_exchanges = ['binance', 'kucoin']
+        # 테스트용: binance, bybit_spot, mxc, gate, bitget,
+        #  okex, gdax, kraken, crypto_com, huobi, 
+        #  kucoin, bingx, bitstamp, gemini, bitmart,
+        #  upbit, bitmax, bitfinex, lbank, bithumb만 선택
+        test_exchanges = ['binance', 'bybit_spot', 'mxc', 'gate', 'bitget',
+                        'okex', 'gdax', 'kraken', 'crypto_com', 'huobi',
+                        'kucoin', 'bingx', 'bitstamp', 'gemini', 'bitmart', 
+                        'upbit', 'bitmax', 'bitfinex', 'lbank', 'bithumb'
+                        ]
         top_100_exchanges = [ex for ex in filtered_exchanges if ex.get('id') in test_exchanges]
         
         if len(top_100_exchanges) == 0:
@@ -503,7 +510,7 @@ def collect_exchange_tickers():
     if failed_exchanges:
         logger.warning(f"❌ 실패한 거래소: {len(failed_exchanges)}개")
     
-    # 성공적으로 완료된 경우에만 batch_status 업데이트
+    # 성공적으로 완료된 경우에만 batch_status 업데이트 (버전 정보 포함)
     if len(completed_exchanges) > 0:
         try:
             # 총 페이징 수집 완료 수 계산
@@ -517,21 +524,30 @@ def collect_exchange_tickers():
             batch_status_ref = db.collection('status').document('batch')
             batch_status_ref.set({
                 "new_tickers": True,
-                "tickers_version": kst.strftime("%Y%m%d"),
+                "tickers_version": kst.strftime("%Y%m%d"),  # 성공한 경우에만 버전 업데이트
                 "completed_exchanges_count": len(completed_exchanges),
                 "total_pages_collected": total_pages_collected,
                 "total_tickers_collected": len(all_exchange_data),
                 "failed_exchanges_count": len(failed_exchanges),
                 "last_updated": kst.isoformat()
             }, merge=True)
-            logger.info(f"✅ batch_status tickers 업데이트: {kst.strftime('%Y%m%d')}")
+            logger.info(f"✅ batch_status tickers 업데이트: {kst.strftime('%Y%m%d')} (버전 정보 포함)")
             logger.info(f"📊 수집 통계 - 성공: {len(completed_exchanges)}개 거래소, {total_pages_collected}개 페이지, {len(all_exchange_data)}개 티커")
             if len(failed_exchanges) > 0:
                 logger.info(f"❌ 실패: {len(failed_exchanges)}개 거래소/페이지")
         except Exception as e:
             logger.error(f"❌ batch_status 업데이트 실패: {e}")
     else:
-        logger.warning("⚠️ 완료된 거래소가 없어 batch_status 업데이트 건너뜀")
+        # 완료된 거래소가 없는 경우 new_tickers만 false로 설정 (버전 정보는 변경하지 않음)
+        try:
+            batch_status_ref = db.collection('status').document('batch')
+            batch_status_ref.set({
+                "new_tickers": False,
+                "last_updated": kst.isoformat()
+            }, merge=True)
+            logger.warning("⚠️ 완료된 거래소가 없어 new_tickers를 false로 설정 (버전 정보 보존)")
+        except Exception as e:
+            logger.error(f"❌ batch_status 업데이트 실패: {e}")
     
     return all_exchange_data, completed_exchanges, failed_exchanges
 
@@ -670,23 +686,81 @@ def collect_coingecko_top_coins():
         logger.info(f"✅ Page {page} 처리 완료: {processed_count}개 코인 저장")
         time.sleep(15)
     
-    # 성공적으로 완료된 경우에만 batch_status 업데이트
+    # 성공적으로 완료된 경우에만 batch_status 업데이트 (버전 정보 포함)
     if processed_count > 0:
         try:
             batch_status_ref = db.collection('status').document('batch')
             batch_status_ref.set({
                 "new_coins": True,
-                "coins_version": kst.strftime("%Y%m%d"),
+                "coins_version": kst.strftime("%Y%m%d"),  # 성공한 경우에만 버전 업데이트
                 "last_updated": kst.isoformat()
             }, merge=True)
-            logger.info(f"✅ batch_status coins_version 업데이트: {kst.strftime('%Y%m%d')} (성공: {processed_count}개)")
+            logger.info(f"✅ batch_status coins_version 업데이트: {kst.strftime('%Y%m%d')} (성공: {processed_count}개, 버전 정보 포함)")
         except Exception as e:
             logger.error(f"❌ batch_status 업데이트 실패: {e}")
     else:
-        logger.warning("⚠️ 처리된 코인이 없어 batch_status 업데이트 건너뜀")
+        # 처리된 코인이 없는 경우 new_coins만 false로 설정 (버전 정보는 변경하지 않음)
+        try:
+            batch_status_ref = db.collection('status').document('batch')
+            batch_status_ref.set({
+                "new_coins": False,
+                "last_updated": kst.isoformat()
+            }, merge=True)
+            logger.warning("⚠️ 처리된 코인이 없어 new_coins를 false로 설정 (버전 정보 보존)")
+        except Exception as e:
+            logger.error(f"❌ batch_status 업데이트 실패: {e}")
         
     return processed_count
 
+
+# ----------------- 타임아웃 처리 함수 -----------------
+def handle_timeout_or_error(run_mode, error=None):
+    """타임아웃이나 오류 발생 시 실패한 거래소 정보를 기록하고 status 업데이트"""
+    try:
+        if run_mode == 'tickers' or run_mode == 'all':
+            # 타임아웃으로 인한 실패 정보 기록
+            timeout_error_data = {
+                'error_type': 'timeout_or_error',
+                'error_message': str(error) if error else 'Job timeout or unexpected error',
+                'timestamp': kst.strftime("%Y%m%d"),
+                'run_mode': run_mode
+            }
+            
+            # failed_exchanges 컬렉션에 타임아웃 정보 저장
+            db.collection(failed_collection).document('timeout_error').set(timeout_error_data)
+            logger.error(f"❌ 타임아웃/오류로 인한 실패 정보 기록: {timeout_error_data}")
+            
+            # batch_status에서 new_tickers를 false로 설정 (버전 정보는 변경하지 않음)
+            batch_status_ref = db.collection('status').document('batch')
+            batch_status_ref.set({
+                "new_tickers": False,
+                "last_updated": kst.isoformat()
+            }, merge=True)
+            logger.info("🔄 타임아웃으로 인해 new_tickers를 false로 설정 (버전 정보 보존)")
+            
+        elif run_mode == 'coins':
+            # 타임아웃으로 인한 실패 정보 기록
+            timeout_error_data = {
+                'error_type': 'timeout_or_error',
+                'error_message': str(error) if error else 'Job timeout or unexpected error',
+                'timestamp': kst.strftime("%Y%m%d"),
+                'run_mode': run_mode
+            }
+            
+            # failed_exchanges 컬렉션에 타임아웃 정보 저장
+            db.collection(failed_collection).document('timeout_error').set(timeout_error_data)
+            logger.error(f"❌ 타임아웃/오류로 인한 실패 정보 기록: {timeout_error_data}")
+            
+            # batch_status에서 new_coins를 false로 설정 (버전 정보는 변경하지 않음)
+            batch_status_ref = db.collection('status').document('batch')
+            batch_status_ref.set({
+                "new_coins": False,
+                "last_updated": kst.isoformat()
+            }, merge=True)
+            logger.info("🔄 타임아웃으로 인해 new_coins를 false로 설정 (버전 정보 보존)")
+            
+    except Exception as status_error:
+        logger.error(f"❌ 타임아웃 처리 중 오류 발생: {status_error}")
 
 # ----------------- 메인 실행 -----------------
 if __name__ == "__main__":
@@ -756,4 +830,6 @@ if __name__ == "__main__":
         
     except Exception as e:
         logger.error(f"❌ 실행 중 오류 발생: {e}")
+        # 타임아웃이나 오류 발생 시 실패 정보 기록
+        handle_timeout_or_error(run_mode, e)
         raise
