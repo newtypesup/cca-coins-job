@@ -290,7 +290,6 @@ def collect_exchange_tickers():
             
             while page <= max_pages and not exchange_collection_completed:
                 ticker_url = f"https://api.coingecko.com/api/v3/exchanges/{exchange_id}/tickers?page={page}"
-                logger.info(f"🔄 {exchange_id} 페이지 {page} 수집 중...")
                 
                 # 페이지 수집 재시도 로직
                 page_success = False
@@ -300,7 +299,7 @@ def collect_exchange_tickers():
                 while retry_count <= max_retries and not page_success:
                     try:
                         if retry_count > 0:
-                            logger.info(f"🔄 {exchange_id} 페이지 {page} 재시도 {retry_count}/{max_retries}")
+                            logger.warning(f"⚠️ {exchange_id} 페이지 {page} 재시도 {retry_count}/{max_retries}")
                         
                         response = requests.get(ticker_url)
                         response.raise_for_status()
@@ -308,17 +307,14 @@ def collect_exchange_tickers():
                         
                         page_tickers = data.get("tickers", [])
                         if not page_tickers:
-                            logger.info(f"📄 {exchange_id} 페이지 {page}에서 더 이상 티커 없음 - 거래소 수집 완료")
                             exchange_collection_completed = True
                             page_success = True
                             break
                         
                         all_tickers.extend(page_tickers)
-                        logger.info(f"📊 {exchange_id} 페이지 {page}: {len(page_tickers)}개 티커 수집")
                         
                         # 마지막 페이지인지 확인 (페이지당 최대 100개이므로 100개 미만이면 마지막 페이지)
                         if len(page_tickers) < 100:
-                            logger.info(f"📄 {exchange_id} 마지막 페이지 도달 (페이지 {page}, {len(page_tickers)}개) - 거래소 수집 완료")
                             exchange_collection_completed = True
                             page_success = True
                             break
@@ -332,14 +328,12 @@ def collect_exchange_tickers():
                             
                             # 5페이지마다 70초 추가 대기 (rate limit 방지)
                             if page % 5 == 0:
-                                logger.info(f"⏳ {exchange_id} 5페이지 완료, 70초 대기 중...")
                                 time.sleep(70)
                         
                     except Exception as page_error:
                         retry_count += 1
                         if retry_count <= max_retries:
                             logger.warning(f"⚠️ {exchange_id} 페이지 {page} 수집 실패 (시도 {retry_count}/{max_retries + 1}): {page_error}")
-                            logger.info(f"⏳ {exchange_id} 페이지 {page} 재시도 전 15초 대기...")
                             time.sleep(15)
                         else:
                             logger.error(f"❌ {exchange_id} 페이지 {page} 최종 실패 (최대 재시도 횟수 초과): {page_error}")
@@ -398,6 +392,7 @@ def collect_exchange_tickers():
                     base = ticker.get('base', '').strip().upper()
                     target = ticker.get('target', '').strip().upper()
                     coin_id = ticker.get('coin_id', '')
+                    trade_url = ticker.get('trade_url', '')
                     
                     if not base or not target:
                         continue
@@ -420,6 +415,7 @@ def collect_exchange_tickers():
                         "base": base,
                         "target": target,
                         "coin_id": coin_id,
+                        "trade_url": trade_url,
                         "keywords": keywords,
                         "timestamp": kst.strftime("%Y%m%d"),
                         "trust_score_rank": trust_score_rank,
@@ -435,6 +431,7 @@ def collect_exchange_tickers():
                         "base": base,
                         "target": target,
                         "coin_id": coin_id,
+                        "trade_url": trade_url,
                         "trust_score_rank": trust_score_rank
                     })
                     processed_pairs += 1
@@ -443,7 +440,6 @@ def collect_exchange_tickers():
                     # 배치 크기 제한에 도달하면 커밋
                     if batch_size >= max_batch_size:
                         batch.commit()
-                        logger.info(f"🔄 {exchange_id} 배치 저장 완료: {batch_size}개 문서")
                         batch = db.batch()
                         batch_size = 0
                     
@@ -454,9 +450,17 @@ def collect_exchange_tickers():
             # 남은 문서들 커밋
             if batch_size > 0:
                 batch.commit()
-                logger.info(f"🔄 {exchange_id} 최종 배치 저장 완료: {batch_size}개 문서")
             
-            logger.info(f"📊 {exchange_id} 처리 통계: {processed_pairs}개 티커/페어 처리")
+            # 실제 저장된 문서 수 확인
+            actual_saved_count = 0
+            for doc in db.collection(tickers_collection).where('exchange_id', '==', exchange_id).where('timestamp', '==', kst.strftime("%Y%m%d")).stream():
+                actual_saved_count += 1
+            
+            # 데이터 불일치 로깅
+            if actual_saved_count != processed_pairs:
+                logger.warning(f"⚠️ {exchange_id} 데이터 불일치: 처리 {processed_pairs}개, 저장 {actual_saved_count}개 (차이: {processed_pairs - actual_saved_count}개)")
+            
+            logger.info(f"📊 {exchange_id} 처리 완료: {actual_saved_count}개 저장")
             
             completed_exchanges.append({
                 'exchange_id': exchange_id,
@@ -465,7 +469,7 @@ def collect_exchange_tickers():
                 'exchange_url': exchange_url,
                 'exchange_country': exchange_country,
                 'trust_score_rank': trust_score_rank,
-                'pairs_count': processed_pairs,
+                'pairs_count': actual_saved_count,  # 실제 저장된 수 사용
                 'timestamp': kst.strftime("%Y%m%d")
             })
             
@@ -478,12 +482,11 @@ def collect_exchange_tickers():
                 "exchange_country": exchange_country,
                 "trust_score_rank": trust_score_rank,
                 "method": "coingecko",
-                "pairs_count": processed_pairs,
+                "pairs_count": actual_saved_count,  # 실제 저장된 수 사용
                 "timestamp": kst.strftime("%Y%m%d"),
                 "status": "success"
             })
             
-            logger.info(f"✅ {exchange_id} 처리 완료")
             
         except Exception as e:
             logger.error(f"❌ {exchange_id} 처리 실패: {e}")
