@@ -41,8 +41,8 @@ completed_collection = f"completed_exchanges_{today_str}"
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
-    # failed_exchanges_ 컬렉션은 7일, 나머지는 3일 전부터 삭제
-    if prefix == "failed_exchanges_":
+    # failed_exchanges_, completed_exchanges_ 컬렉션은 7일 전부터 삭제
+    if prefix in ["failed_exchanges_", "completed_exchanges_"]:
         cutoff_date = kst - timedelta(days=7)  # 일주일 전
     else:
         cutoff_date = kst - timedelta(days=3)  # 3일 전
@@ -109,17 +109,27 @@ def delete_old_collections(prefix):
     
     logger.info(f"✅ 오래된 컬렉션 정리 완료: {deleted_count}개 삭제")
 
-# ----------------- tickers, logos 컬렉션에서 오래된 문서 삭제 -----------------
+# ----------------- tickers, coins 컬렉션에서 오래된 문서 삭제 -----------------
 def delete_old_documents_from_collections():
-    """tickers, coins 컬렉션에서 timestamp 필드가 3일 전 이전인 문서들을 삭제"""
-    cutoff_date = kst - timedelta(days=3)  # 3일 전
-    cutoff_str = cutoff_date.strftime("%Y%m%d")
-    logger.info(f"🗑️ tickers, coins 컬렉션에서 오래된 문서 삭제 시작 (cutoff: {cutoff_str})")
+    """tickers, coins 컬렉션에서 timestamp 필드가 지정된 기간 이전인 문서들을 삭제"""
+    # tickers는 3일, coins는 14일(2주) 전부터 삭제
+    tickers_cutoff_date = kst - timedelta(days=3)  # 3일 전
+    coins_cutoff_date = kst - timedelta(days=14)   # 2주 전
     
-    collections_to_clean = ['tickers', 'coins']
+    tickers_cutoff_str = tickers_cutoff_date.strftime("%Y%m%d")
+    coins_cutoff_str = coins_cutoff_date.strftime("%Y%m%d")
+    
+    logger.info(f"🗑️ tickers, coins 컬렉션에서 오래된 문서 삭제 시작 (tickers cutoff: {tickers_cutoff_str}, coins cutoff: {coins_cutoff_str})")
+    
+    collections_to_clean = [
+        {'name': 'tickers', 'cutoff': tickers_cutoff_str},
+        {'name': 'coins', 'cutoff': coins_cutoff_str}
+    ]
     total_deleted = 0
     
-    for collection_name in collections_to_clean:
+    for collection_info in collections_to_clean:
+        collection_name = collection_info['name']
+        cutoff_str = collection_info['cutoff']
         try:
             collection_ref = db.collection(collection_name)
             deleted_count = 0
