@@ -243,11 +243,11 @@ def collect_exchange_tickers():
         # 테스트용: binance, bybit_spot, mxc, gate, bitget,
         #  okex, gdax, kraken, crypto_com, huobi, 
         #  kucoin, bingx, bitstamp, gemini, bitmart,
-        #  upbit, bitmax, bitfinex, lbank, bithumb만 선택
+        #  upbit, digifinex, bitfinex, lbank, bithumb만 선택
         test_exchanges = ['binance', 'bybit_spot', 'mxc', 'gate', 'bitget',
                         'okex', 'gdax', 'kraken', 'crypto_com', 'huobi',
                         'kucoin', 'bingx', 'bitstamp', 'gemini', 'bitmart', 
-                        'upbit', 'bitmax', 'bitfinex', 'lbank', 'bithumb'
+                        'upbit', 'digifinex', 'bitfinex', 'lbank', 'bithumb'
                         ]
         top_100_exchanges = [ex for ex in filtered_exchanges if ex.get('id') in test_exchanges]
         
@@ -406,6 +406,12 @@ def collect_exchange_tickers():
                     
                     if not base or not target:
                         continue
+                    
+                    # bitfinex 거래소의 경우 특정 target만 수집
+                    if exchange_id == 'bitfinex':
+                        allowed_targets = ['BTC', 'USD', 'EUR', 'GBP', 'TRY']
+                        if target not in allowed_targets:
+                            continue
                     
                     # 문서 ID 생성: {exchange_id}_{base}_{target}
                     doc_id = f"{exchange_id}_{base}_{target}_{kst.strftime('%Y%m%d')}"
