@@ -12,8 +12,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r requirements.txt
 
-# 앱 소스만 복사 (민감 JSON 불포함)
-COPY main.py .
+# 앱 소스 복사
+COPY coins_job.py .
 
 # 실행
-CMD ["python", "main.py"]
+CMD ["python", "coins_job.py"]
