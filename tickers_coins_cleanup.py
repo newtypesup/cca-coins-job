@@ -41,9 +41,9 @@ completed_collection = f"completed_exchanges_{today_str}"
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
-    # failed_exchanges_, completed_exchanges_ 컬렉션은 7일 전부터 삭제
+    # failed_exchanges_, completed_exchanges_ 컬렉션은 3일 전부터 삭제
     if prefix in ["failed_exchanges_", "completed_exchanges_"]:
-        cutoff_date = kst - timedelta(days=7)  # 일주일 전
+        cutoff_date = kst - timedelta(days=3)  # 3일 전
     else:
         cutoff_date = kst - timedelta(days=3)  # 3일 전
     cutoff_str = cutoff_date.strftime("%Y%m%d")
@@ -112,9 +112,9 @@ def delete_old_collections(prefix):
 # ----------------- tickers, coins 컬렉션에서 오래된 문서 삭제 -----------------
 def delete_old_documents_from_collections():
     """tickers, coins 컬렉션에서 timestamp 필드가 지정된 기간 이전인 문서들을 삭제"""
-    # tickers는 100일, coins는 100일 전부터 삭제
+    # tickers는 100일, coins는 14일 전부터 삭제
     tickers_cutoff_date = kst - timedelta(days=100)  # 100일 전
-    coins_cutoff_date = kst - timedelta(days=100)   # 100일 전
+    coins_cutoff_date = kst - timedelta(days=14)   # 14일 전
     
     tickers_cutoff_str = tickers_cutoff_date.strftime("%Y%m%d")
     coins_cutoff_str = coins_cutoff_date.strftime("%Y%m%d")
@@ -810,6 +810,215 @@ def collect_coingecko_top_coins():
     return processed_count
 
 
+# ----------------- exchanges 컬렉션 생성 함수 -----------------
+def create_exchanges_documents():
+    """Create exchanges collection documents from tickers collection"""
+    # 작업 시작 시 new_exchanges만 false로 설정 (기존 필드 유지)
+    try:
+        batch_status_ref = db.collection('status').document('batch')
+        batch_status_ref.set({
+            "new_exchanges": False,
+            "last_updated": kst.isoformat()
+        }, merge=True)
+        logger.info("🔄 exchanges 변환 시작 - new_exchanges: false")
+    except Exception as e:
+        logger.error(f"❌ batch_status 초기화 실패: {e}")
+    
+    # tickers 컬렉션에서 거래소별로 데이터 수집
+    logger.info("🔄 tickers 컬렉션에서 거래소별 데이터 수집 시작")
+    
+    try:
+        # 거래소별로 그룹화
+        exchanges_data = {}
+        
+        # tickers 컬렉션의 모든 문서 스트림
+        tickers_ref = db.collection(tickers_collection)
+        for doc in tickers_ref.stream():
+            doc_data = doc.to_dict()
+            exchange_id = doc_data.get('exchange_id')
+            
+            if not exchange_id:
+                continue
+            
+            if exchange_id not in exchanges_data:
+                exchanges_data[exchange_id] = {
+                    'exchange_id': exchange_id,
+                    'exchange_name': doc_data.get('exchange_name', ''),
+                    'exchange_image': doc_data.get('exchange_image', ''),
+                    'exchange_url': doc_data.get('exchange_url', ''),
+                    'exchange_country': doc_data.get('exchange_country', ''),
+                    'trust_score_rank': doc_data.get('trust_score_rank', 999),
+                    'timestamp': kst.strftime("%Y%m%d"),
+                    'source': 'coingecko',
+                    'tickers': {}
+                }
+            
+            # 티커 페어 정보 추가
+            base = doc_data.get('base', '')
+            target = doc_data.get('target', '')
+            if base and target:
+                ticker_key = f"{base}_{target}"
+                exchanges_data[exchange_id]['tickers'][ticker_key] = {
+                    'coin_id': doc_data.get('coin_id', ''),
+                    'base': base,
+                    'target': target,
+                    'trade_url': doc_data.get('trade_url', ''),
+                    'keywords': doc_data.get('keywords', [])
+                }
+        
+        logger.info(f"📊 총 {len(exchanges_data)}개 거래소 데이터 수집 완료")
+        
+        # 각 거래소별로 문서 생성 (1MB 제한 고려)
+        created_documents = 0
+        processed_exchanges = 0
+        
+        for exchange_id, exchange_data in exchanges_data.items():
+            exchange_name = exchange_data.get('exchange_name', exchange_id)
+            tickers = exchange_data['tickers']
+            ticker_count = len(tickers)
+            
+            logger.info(f"🔄 {exchange_id} 처리 중: {ticker_count}개 티커")
+            
+            # 티커를 청크로 분할 (1MB 제한 고려)
+            max_tickers_per_doc = 800  # 기본값
+            ticker_items = list(tickers.items())
+            
+            doc_number = 1
+            chunk_start = 0
+            
+            while chunk_start < len(ticker_items):
+                # 청크 크기 조정 (1MB 제한 고려)
+                chunk_end = min(chunk_start + max_tickers_per_doc, len(ticker_items))
+                chunk_tickers = dict(ticker_items[chunk_start:chunk_end])
+                
+                # 문서 크기 추정
+                test_doc = {
+                    **exchange_data,
+                    'tickers': chunk_tickers,
+                    'count': len(chunk_tickers)
+                }
+                
+                # 크기가 너무 크면 청크 크기 줄이기
+                while len(str(test_doc)) > 900000:  # 900KB로 여유있게
+                    max_tickers_per_doc = max_tickers_per_doc // 2
+                    if max_tickers_per_doc < 100:
+                        max_tickers_per_doc = 100
+                        break
+                    
+                    chunk_end = min(chunk_start + max_tickers_per_doc, len(ticker_items))
+                    chunk_tickers = dict(ticker_items[chunk_start:chunk_end])
+                    test_doc = {
+                        **exchange_data,
+                        'tickers': chunk_tickers,
+                        'count': len(chunk_tickers)
+                    }
+                
+                # 최종 문서 생성
+                final_doc = {
+                    **exchange_data,
+                    'tickers': chunk_tickers,
+                    'count': len(chunk_tickers)
+                }
+                
+                # 문서 ID 생성
+                doc_id = f"{exchange_id}_{doc_number}_{kst.strftime('%Y%m%d')}"
+                
+                # Firestore에 저장
+                db.collection('exchanges').document(doc_id).set(final_doc)
+                created_documents += 1
+                
+                logger.info(f"✅ {exchange_id} 문서 {doc_number} 생성: {len(chunk_tickers)}개 티커 (ID: {doc_id})")
+                
+                chunk_start = chunk_end
+                doc_number += 1
+            
+            processed_exchanges += 1
+        
+        # 성공적으로 완료된 경우에만 batch_status 업데이트 (버전 정보 포함)
+        if created_documents > 0:
+            try:
+                batch_status_ref = db.collection('status').document('batch')
+                batch_status_ref.set({
+                    "new_exchanges": True,
+                    "exchanges_version": kst.strftime("%Y%m%d"),  # 성공한 경우에만 버전 업데이트
+                    "processed_exchanges_count": processed_exchanges,
+                    "created_documents_count": created_documents,
+                    "last_updated": kst.isoformat()
+                }, merge=True)
+                logger.info(f"✅ batch_status exchanges 업데이트: {kst.strftime('%Y%m%d')} (버전 정보 포함)")
+                logger.info(f"📊 변환 통계 - 처리: {processed_exchanges}개 거래소, 생성: {created_documents}개 문서")
+                
+                # 상태 업데이트 완료 후 이전 버전 문서 삭제
+                delete_old_exchanges_documents()
+                
+            except Exception as e:
+                logger.error(f"❌ batch_status 업데이트 실패: {e}")
+        else:
+            # 생성된 문서가 없는 경우 new_exchanges만 false로 설정 (버전 정보는 변경하지 않음)
+            try:
+                batch_status_ref = db.collection('status').document('batch')
+                batch_status_ref.set({
+                    "new_exchanges": False,
+                    "last_updated": kst.isoformat()
+                }, merge=True)
+                logger.warning("⚠️ 생성된 문서가 없어 new_exchanges를 false로 설정 (버전 정보 보존)")
+            except Exception as e:
+                logger.error(f"❌ batch_status 업데이트 실패: {e}")
+        
+        return processed_exchanges, created_documents
+        
+    except Exception as e:
+        logger.error(f"❌ exchanges 문서 생성 실패: {e}")
+        return 0, 0
+
+def delete_old_exchanges_documents():
+    """Delete exchanges documents older than exchanges_version in status"""
+    logger.info("🗑️ exchanges 컬렉션에서 이전 버전 문서 삭제 시작")
+    
+    try:
+        # status 컬렉션에서 exchanges_version 확인
+        status_ref = db.collection('status').document('batch')
+        status_data = status_ref.get().to_dict()
+        exchanges_version = status_data.get('exchanges_version', '')
+        
+        if not exchanges_version:
+            logger.warning("⚠️ exchanges_version이 없어 삭제 작업을 건너뜁니다")
+            return 0
+        
+        collection_ref = db.collection('exchanges')
+        deleted_count = 0
+        batch = db.batch()
+        batch_size = 0
+        
+        for doc in collection_ref.stream():
+            doc_data = doc.to_dict()
+            doc_timestamp = doc_data.get('timestamp', '')
+            
+            # exchanges_version보다 이전인 문서 삭제
+            if doc_timestamp and doc_timestamp < exchanges_version:
+                batch.delete(doc.reference)
+                deleted_count += 1
+                batch_size += 1
+                
+                # 배치 크기 제한에 도달하면 커밋
+                if batch_size >= 250:
+                    batch.commit()
+                    logger.info(f"🔄 exchanges 이전 버전 문서 배치 삭제 진행: {deleted_count}개")
+                    batch = db.batch()
+                    batch_size = 0
+        
+        # 남은 문서들 커밋
+        if batch_size > 0:
+            batch.commit()
+        
+        logger.info(f"✅ exchanges 컬렉션 이전 버전 문서 삭제 완료: {deleted_count}개 (기준: {exchanges_version})")
+        return deleted_count
+        
+    except Exception as e:
+        logger.error(f"❌ exchanges 컬렉션 이전 버전 문서 삭제 실패: {e}")
+        return 0
+
+
 # ----------------- 타임아웃 처리 함수 -----------------
 def handle_timeout_or_error(run_mode, error=None):
     """타임아웃이나 오류 발생 시 실패한 거래소 정보를 기록하고 status 업데이트"""
@@ -877,6 +1086,11 @@ if __name__ == "__main__":
             logger.info("   CoinGecko 상위 2000개 코인 수집 시작 (RUN_MODE=coins)")
             processed_count = collect_coingecko_top_coins()
             logger.info(f"✅ CoinGecko 코인 데이터 수집 완료: {processed_count}개 코인")
+
+        elif run_mode == 'exchanges':
+            logger.info("🔄 tickers → exchanges 변환 시작 (RUN_MODE=exchanges)")
+            processed_exchanges, created_documents = create_exchanges_documents()
+            logger.info(f"✅ exchanges 변환 완료: {processed_exchanges}개 거래소, {created_documents}개 문서")
 
         elif run_mode == 'cleanup':
             logger.info("   오래된 컬렉션 정리 시작 (RUN_MODE=cleanup)")
