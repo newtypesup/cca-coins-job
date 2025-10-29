@@ -41,8 +41,10 @@ completed_collection = f"completed_exchanges_{today_str}"
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
-    # failed_exchanges_, completed_exchanges_ 컬렉션은 7일 전부터 삭제
-    if prefix in ["failed_exchanges_", "completed_exchanges_"]:
+    # completed_exchanges_ 컬렉션은 3일 전부터 삭제, failed_exchanges_는 7일 전부터 삭제
+    if prefix == "completed_exchanges_":
+        cutoff_date = kst - timedelta(days=3)  # 3일 전
+    elif prefix == "failed_exchanges_":
         cutoff_date = kst - timedelta(days=7)  # 일주일 전
     else:
         cutoff_date = kst - timedelta(days=3)  # 3일 전
@@ -111,80 +113,118 @@ def delete_old_collections(prefix):
 
 # ----------------- tickers, coins 컬렉션에서 오래된 문서 삭제 -----------------
 def delete_old_documents_from_collections():
-    """tickers, coins 컬렉션에서 timestamp 필드가 지정된 기간 이전인 문서들을 삭제"""
-    # tickers는 100일, coins는 14일 전부터 삭제
-    tickers_cutoff_date = kst - timedelta(days=100)  # 100일 전
-    coins_cutoff_date = kst - timedelta(days=14)   # 14일 전
+    """tickers, coins 컬렉션에서 status의 버전 기준으로 보관 기간이 지난 문서들을 삭제"""
+    logger.info("🗑️ tickers, coins 컬렉션에서 오래된 문서 삭제 시작")
     
-    tickers_cutoff_str = tickers_cutoff_date.strftime("%Y%m%d")
-    coins_cutoff_str = coins_cutoff_date.strftime("%Y%m%d")
-    
-    logger.info(f"🗑️ tickers, coins 컬렉션에서 오래된 문서 삭제 시작 (tickers cutoff: {tickers_cutoff_str}, coins cutoff: {coins_cutoff_str})")
-    
-    collections_to_clean = [
-        {'name': 'tickers', 'cutoff': tickers_cutoff_str},
-        {'name': 'coins', 'cutoff': coins_cutoff_str}
-    ]
-    total_deleted = 0
-    
-    for collection_info in collections_to_clean:
-        collection_name = collection_info['name']
-        cutoff_str = collection_info['cutoff']
-        try:
-            collection_ref = db.collection(collection_name)
-            deleted_count = 0
-            batch = db.batch()
-            batch_size = 0
-            max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
-            
-            # 컬렉션의 모든 문서를 스트림으로 가져와서 timestamp 확인
-            for doc in collection_ref.stream():
-                doc_data = doc.to_dict()
-                doc_timestamp = doc_data.get('timestamp', '')
-                
-                # timestamp가 cutoff 날짜보다 이전이면 삭제 대상
-                if doc_timestamp and doc_timestamp <= cutoff_str:
-                    batch.delete(doc.reference)
-                    deleted_count += 1
-                    batch_size += 1
-                    
-                    # 배치 크기 제한에 도달하면 커밋
-                    if batch_size >= max_batch_size:
-                        batch.commit()
-                        logger.info(f"🔄 {collection_name} 배치 삭제 진행: {deleted_count}개 문서")
-                        batch = db.batch()
-                        batch_size = 0
-            
-            # 남은 문서들 커밋
-            if batch_size > 0:
-                batch.commit()
-            
-            logger.info(f"🗑️ {collection_name} 컬렉션에서 오래된 문서 삭제: {deleted_count}개")
-            total_deleted += deleted_count
-            
-        except Exception as e:
-            logger.error(f"❌ {collection_name} 컬렉션 문서 삭제 실패: {e}")
-            # 개별 문서 삭제로 폴백 시도
+    try:
+        # status 컬렉션에서 버전 정보 확인
+        status_ref = db.collection('status').document('batch')
+        status_data = status_ref.get().to_dict()
+        
+        tickers_version = status_data.get('tickers_version', '')
+        coins_version = status_data.get('coins_version', '')
+        
+        # tickers는 100일, coins는 14일 전부터 삭제
+        tickers_cutoff_str = None
+        coins_cutoff_str = None
+        
+        if tickers_version:
             try:
-                logger.info(f"🔄 {collection_name} 개별 문서 삭제로 폴백 시도")
+                tickers_version_date = datetime.strptime(tickers_version, '%Y%m%d')
+                tickers_cutoff_date = tickers_version_date - timedelta(days=100)  # 100일 전
+                tickers_cutoff_str = tickers_cutoff_date.strftime('%Y%m%d')
+            except ValueError:
+                logger.error(f"❌ tickers_version 형식 오류: {tickers_version}")
+        
+        if coins_version:
+            try:
+                coins_version_date = datetime.strptime(coins_version, '%Y%m%d')
+                coins_cutoff_date = coins_version_date - timedelta(days=14)   # 14일 전
+                coins_cutoff_str = coins_cutoff_date.strftime('%Y%m%d')
+            except ValueError:
+                logger.error(f"❌ coins_version 형식 오류: {coins_version}")
+        
+        logger.info(f"🗑️ 컬렉션 정리 기준 - tickers: {tickers_version} → {tickers_cutoff_str}, coins: {coins_version} → {coins_cutoff_str}")
+        
+        collections_to_clean = []
+        
+        if tickers_cutoff_str:
+            collections_to_clean.append({'name': 'tickers', 'cutoff': tickers_cutoff_str, 'version': tickers_version})
+        
+        if coins_cutoff_str:
+            collections_to_clean.append({'name': 'coins', 'cutoff': coins_cutoff_str, 'version': coins_version})
+        
+        if not collections_to_clean:
+            logger.warning("⚠️ 정리할 컬렉션이 없습니다 (버전 정보 없음)")
+            return 0
+        
+        total_deleted = 0
+        
+        for collection_info in collections_to_clean:
+            collection_name = collection_info['name']
+            cutoff_str = collection_info['cutoff']
+            version = collection_info['version']
+            
+            try:
                 collection_ref = db.collection(collection_name)
-                fallback_deleted = 0
+                deleted_count = 0
+                batch = db.batch()
+                batch_size = 0
+                max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
                 
-                for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
+                # 컬렉션의 모든 문서를 스트림으로 가져와서 timestamp 확인
+                for doc in collection_ref.stream():
                     doc_data = doc.to_dict()
                     doc_timestamp = doc_data.get('timestamp', '')
                     
-                    if doc_timestamp and doc_timestamp < cutoff_str:
-                        doc.reference.delete()
-                        fallback_deleted += 1
+                    # timestamp가 cutoff 날짜보다 이전이면 삭제 대상
+                    if doc_timestamp and doc_timestamp <= cutoff_str:
+                        batch.delete(doc.reference)
+                        deleted_count += 1
+                        batch_size += 1
+                        
+                        # 배치 크기 제한에 도달하면 커밋
+                        if batch_size >= max_batch_size:
+                            batch.commit()
+                            logger.info(f"🔄 {collection_name} 배치 삭제 진행: {deleted_count}개 문서")
+                            batch = db.batch()
+                            batch_size = 0
                 
-                logger.info(f"✅ {collection_name} 폴백 삭제 성공: {fallback_deleted}개")
-                total_deleted += fallback_deleted
+                # 남은 문서들 커밋
+                if batch_size > 0:
+                    batch.commit()
                 
-            except Exception as fallback_error:
-                logger.error(f"❌ {collection_name} 폴백 삭제도 실패: {fallback_error}")
-    
-    logger.info(f"✅ tickers, coins 컬렉션 오래된 문서 정리 완료: 총 {total_deleted}개 삭제")
+                logger.info(f"🗑️ {collection_name} 컬렉션에서 오래된 문서 삭제: {deleted_count}개 (기준: {version}, cutoff: {cutoff_str})")
+                total_deleted += deleted_count
+                
+            except Exception as e:
+                logger.error(f"❌ {collection_name} 컬렉션 문서 삭제 실패: {e}")
+                # 개별 문서 삭제로 폴백 시도
+                try:
+                    logger.info(f"🔄 {collection_name} 개별 문서 삭제로 폴백 시도")
+                    collection_ref = db.collection(collection_name)
+                    fallback_deleted = 0
+                    
+                    for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
+                        doc_data = doc.to_dict()
+                        doc_timestamp = doc_data.get('timestamp', '')
+                        
+                        if doc_timestamp and doc_timestamp <= cutoff_str:
+                            doc.reference.delete()
+                            fallback_deleted += 1
+                    
+                    logger.info(f"✅ {collection_name} 폴백 삭제 성공: {fallback_deleted}개")
+                    total_deleted += fallback_deleted
+                    
+                except Exception as fallback_error:
+                    logger.error(f"❌ {collection_name} 폴백 삭제도 실패: {fallback_error}")
+        
+        logger.info(f"✅ tickers, coins 컬렉션 오래된 문서 정리 완료: 총 {total_deleted}개 삭제")
+        return total_deleted
+        
+    except Exception as e:
+        logger.error(f"❌ 컬렉션 문서 삭제 실패: {e}")
+        return 0
 
 
 # ----------------- CoinGecko API를 사용한 거래소 티커/페어 수집 -----------------
@@ -895,7 +935,8 @@ def create_exchanges_documents():
                 test_doc = {
                     **exchange_data,
                     'tickers': chunk_tickers,
-                    'count': len(chunk_tickers)
+                    'count': len(chunk_tickers),
+                    'timestamp': kst.strftime("%Y%m%d")  # 테스트 문서에도 timestamp 추가
                 }
                 
                 # 크기가 너무 크면 청크 크기 줄이기
@@ -910,14 +951,16 @@ def create_exchanges_documents():
                     test_doc = {
                         **exchange_data,
                         'tickers': chunk_tickers,
-                        'count': len(chunk_tickers)
+                        'count': len(chunk_tickers),
+                        'timestamp': kst.strftime("%Y%m%d")  # 청크 조정 테스트 문서에도 timestamp 추가
                     }
                 
                 # 최종 문서 생성
                 final_doc = {
                     **exchange_data,
                     'tickers': chunk_tickers,
-                    'count': len(chunk_tickers)
+                    'count': len(chunk_tickers),
+                    'timestamp': kst.strftime("%Y%m%d")  # 20251029 형태로 추가
                 }
                 
                 # 문서 ID 생성
@@ -947,9 +990,7 @@ def create_exchanges_documents():
                 }, merge=True)
                 logger.info(f"✅ batch_status exchanges 업데이트: {kst.strftime('%Y%m%d')} (버전 정보 포함)")
                 logger.info(f"📊 변환 통계 - 처리: {processed_exchanges}개 거래소, 생성: {created_documents}개 문서")
-                
-                # 상태 업데이트 완료 후 이전 버전 문서 삭제
-                delete_old_exchanges_documents()
+                logger.info("ℹ️ 이전 버전 exchanges 문서는 cleanup 모드에서 정리됩니다")
                 
             except Exception as e:
                 logger.error(f"❌ batch_status 업데이트 실패: {e}")
@@ -971,52 +1012,135 @@ def create_exchanges_documents():
         logger.error(f"❌ exchanges 문서 생성 실패: {e}")
         return 0, 0
 
-def delete_old_exchanges_documents():
-    """Delete exchanges documents older than exchanges_version in status"""
-    logger.info("🗑️ exchanges 컬렉션에서 이전 버전 문서 삭제 시작")
+# ----------------- 임시: exchanges 컬렉션 즉시 삭제 함수 -----------------
+def delete_all_exchanges_documents():
+    """임시 함수: exchanges 컬렉션의 모든 문서를 즉시 삭제"""
+    logger.info("🗑️ [임시] exchanges 컬렉션의 모든 문서 즉시 삭제 시작")
     
     try:
-        # status 컬렉션에서 exchanges_version 확인
-        status_ref = db.collection('status').document('batch')
-        status_data = status_ref.get().to_dict()
-        exchanges_version = status_data.get('exchanges_version', '')
-        
-        if not exchanges_version:
-            logger.warning("⚠️ exchanges_version이 없어 삭제 작업을 건너뜁니다")
-            return 0
-        
         collection_ref = db.collection('exchanges')
         deleted_count = 0
         batch = db.batch()
         batch_size = 0
+        max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
         
+        # 모든 문서를 스트림으로 가져와서 삭제
         for doc in collection_ref.stream():
-            doc_data = doc.to_dict()
-            doc_timestamp = doc_data.get('timestamp', '')
+            batch.delete(doc.reference)
+            deleted_count += 1
+            batch_size += 1
             
-            # exchanges_version보다 이전인 문서 삭제
-            if doc_timestamp and doc_timestamp < exchanges_version:
-                batch.delete(doc.reference)
-                deleted_count += 1
-                batch_size += 1
-                
-                # 배치 크기 제한에 도달하면 커밋
-                if batch_size >= 250:
-                    batch.commit()
-                    logger.info(f"🔄 exchanges 이전 버전 문서 배치 삭제 진행: {deleted_count}개")
-                    batch = db.batch()
-                    batch_size = 0
+            # 배치 크기 제한에 도달하면 커밋
+            if batch_size >= max_batch_size:
+                batch.commit()
+                logger.info(f"🔄 [임시] exchanges 모든 문서 배치 삭제 진행: {deleted_count}개")
+                batch = db.batch()
+                batch_size = 0
         
         # 남은 문서들 커밋
         if batch_size > 0:
             batch.commit()
         
-        logger.info(f"✅ exchanges 컬렉션 이전 버전 문서 삭제 완료: {deleted_count}개 (기준: {exchanges_version})")
+        logger.info(f"✅ [임시] exchanges 컬렉션 모든 문서 삭제 완료: {deleted_count}개")
         return deleted_count
         
     except Exception as e:
-        logger.error(f"❌ exchanges 컬렉션 이전 버전 문서 삭제 실패: {e}")
-        return 0
+        logger.error(f"❌ [임시] exchanges 컬렉션 모든 문서 삭제 실패: {e}")
+        # 개별 문서 삭제로 폴백 시도
+        try:
+            logger.info(f"🔄 [임시] exchanges 개별 문서 삭제로 폴백 시도")
+            collection_ref = db.collection('exchanges')
+            fallback_deleted = 0
+            
+            for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
+                doc.reference.delete()
+                fallback_deleted += 1
+            
+            logger.info(f"✅ [임시] exchanges 폴백 삭제 성공: {fallback_deleted}개")
+            return fallback_deleted
+            
+        except Exception as fallback_error:
+            logger.error(f"❌ [임시] exchanges 폴백 삭제도 실패: {fallback_error}")
+            return 0
+
+# ----------------- 기존 exchanges 삭제 함수 (주석처리) -----------------
+# def delete_old_exchanges_documents():
+#     """Delete exchanges documents older than exchanges_version in status (3일 전부터 삭제)"""
+#     logger.info("🗑️ exchanges 컬렉션에서 이전 버전 문서 삭제 시작")
+#     
+#     try:
+#         # status 컬렉션에서 exchanges_version 확인
+#         status_ref = db.collection('status').document('batch')
+#         status_data = status_ref.get().to_dict()
+#         exchanges_version = status_data.get('exchanges_version', '')
+#         
+#         if not exchanges_version:
+#             logger.warning("⚠️ exchanges_version이 없어 삭제 작업을 건너뜁니다")
+#             return 0
+#         
+#         # exchanges_version으로부터 3일 전 날짜 계산
+#         try:
+#             version_date = datetime.strptime(exchanges_version, '%Y%m%d')
+#             cutoff_date = version_date - timedelta(days=3)  # 3일 전
+#             cutoff_str = cutoff_date.strftime('%Y%m%d')
+#         except ValueError:
+#             logger.error(f"❌ exchanges_version 형식 오류: {exchanges_version}")
+#             return 0
+#         
+#         logger.info(f"🗑️ exchanges 컬렉션 정리 시작 (exchanges_version: {exchanges_version}, cutoff: {cutoff_str})")
+#         
+#         collection_ref = db.collection('exchanges')
+#         deleted_count = 0
+#         batch = db.batch()
+#         batch_size = 0
+#         max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
+#         
+#         for doc in collection_ref.stream():
+#             doc_data = doc.to_dict()
+#             doc_timestamp = doc_data.get('timestamp', '')
+#             
+#             # exchanges_version으로부터 3일 전보다 이전인 문서 삭제
+#             if doc_timestamp and doc_timestamp <= cutoff_str:
+#                 batch.delete(doc.reference)
+#                 deleted_count += 1
+#                 batch_size += 1
+#                 
+#                 # 배치 크기 제한에 도달하면 커밋
+#                 if batch_size >= max_batch_size:
+#                     batch.commit()
+#                     logger.info(f"🔄 exchanges 이전 버전 문서 배치 삭제 진행: {deleted_count}개")
+#                     batch = db.batch()
+#                     batch_size = 0
+#         
+#         # 남은 문서들 커밋
+#         if batch_size > 0:
+#             batch.commit()
+#         
+#         logger.info(f"✅ exchanges 컬렉션 이전 버전 문서 삭제 완료: {deleted_count}개 (기준: {exchanges_version}, cutoff: {cutoff_str})")
+#         return deleted_count
+#         
+#     except Exception as e:
+#         logger.error(f"❌ exchanges 컬렉션 이전 버전 문서 삭제 실패: {e}")
+#         # 개별 문서 삭제로 폴백 시도
+#         try:
+#             logger.info(f"🔄 exchanges 개별 문서 삭제로 폴백 시도")
+#             collection_ref = db.collection('exchanges')
+#             fallback_deleted = 0
+#             
+#             for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
+#                 doc_data = doc.to_dict()
+#                 doc_timestamp = doc_data.get('timestamp', '')
+#                 
+#                 if doc_timestamp and doc_timestamp <= cutoff_str:
+#                     doc.reference.delete()
+#                     fallback_deleted += 1
+#             
+#             logger.info(f"✅ exchanges 폴백 삭제 성공: {fallback_deleted}개")
+#             return fallback_deleted
+#             
+#         except Exception as fallback_error:
+#             logger.error(f"❌ exchanges 폴백 삭제도 실패: {fallback_error}")
+#             return 0
 
 
 # ----------------- 타임아웃 처리 함수 -----------------
@@ -1109,19 +1233,59 @@ if __name__ == "__main__":
             delete_old_collections("completed_exchanges_")  # completed_exchanges_날짜 컬렉션만 삭제
             delete_old_documents_from_collections()  # tickers, coins 컬렉션에서 오래된 문서 삭제
             
+            # [임시] exchanges 컬렉션의 모든 문서 즉시 삭제
+            logger.info("⚠️ [임시] exchanges 컬렉션의 모든 문서를 즉시 삭제합니다")
+            deleted_exchanges_count = delete_all_exchanges_documents()
+            logger.info(f"✅ [임시] exchanges 컬렉션 삭제 완료: {deleted_exchanges_count}개 문서")
+            
+            # 기존 exchanges 삭제 로직은 주석처리됨
+            # delete_old_exchanges_documents()  # exchanges 컬렉션에서 오래된 문서 삭제
+            
             # cleanup 작업 성공 시 batch_status 업데이트
             try:
                 batch_status_ref = db.collection('status').document('batch')
                 batch_status_ref.set({
                     "cleanup_date": kst.strftime("%Y%m%d"),
+                    "exchanges_deleted_count": deleted_exchanges_count,  # 삭제된 exchanges 문서 수 추가
                     "last_updated": kst.isoformat()
                 }, merge=True)
-                logger.info(f"✅ batch_status cleanup 완료: {kst.strftime('%Y%m%d')}")
+                logger.info(f"✅ batch_status cleanup 완료: {kst.strftime('%Y%m%d')} (exchanges 삭제: {deleted_exchanges_count}개)")
             except Exception as e:
                 logger.error(f"❌ batch_status 업데이트 실패: {e}")
             
             logger.info("✅ 오래된 컬렉션 정리 완료")
 
+        elif run_mode == 'delete-exchanges':
+            logger.info("🗑️ [임시] exchanges 컬렉션만 삭제 시작 (RUN_MODE=delete-exchanges)")
+            
+            # 작업 시작 시 batch_status 업데이트
+            try:
+                batch_status_ref = db.collection('status').document('batch')
+                batch_status_ref.set({
+                    "last_updated": kst.isoformat()
+                }, merge=True)
+                logger.info("🔄 exchanges 삭제 작업 시작")
+            except Exception as e:
+                logger.error(f"❌ batch_status 초기화 실패: {e}")
+            
+            # exchanges 컬렉션의 모든 문서 즉시 삭제
+            logger.info("⚠️ [임시] exchanges 컬렉션의 모든 문서를 즉시 삭제합니다")
+            deleted_exchanges_count = delete_all_exchanges_documents()
+            logger.info(f"✅ [임시] exchanges 컬렉션 삭제 완료: {deleted_exchanges_count}개 문서")
+            
+            # 작업 완료 시 batch_status 업데이트
+            try:
+                batch_status_ref = db.collection('status').document('batch')
+                batch_status_ref.set({
+                    "exchanges_deleted_date": kst.strftime("%Y%m%d"),
+                    "exchanges_deleted_count": deleted_exchanges_count,
+                    "last_updated": kst.isoformat()
+                }, merge=True)
+                logger.info(f"✅ batch_status exchanges 삭제 완료: {kst.strftime('%Y%m%d')} (삭제: {deleted_exchanges_count}개)")
+            except Exception as e:
+                logger.error(f"❌ batch_status 업데이트 실패: {e}")
+            
+            logger.info("✅ exchanges 컬렉션 삭제 작업 완료")
 
         else:
             logger.info("   CoinGecko API를 통한 거래소 티커/페어 수집 시작 (RUN_MODE=all)")
