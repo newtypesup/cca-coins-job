@@ -227,6 +227,47 @@ def delete_old_documents_from_collections():
         return 0
 
 
+# ----------------- 한국어 키워드 생성 함수 -----------------
+def get_korean_keywords(exchange_id, base, target):
+    """한국 거래소(upbit, bithumb)의 경우 한국어 키워드 생성 (KRW 페어만)"""
+    if exchange_id not in ['upbit', 'bithumb'] or target != 'KRW':
+        return []
+    
+    try:
+        # API URL 설정
+        if exchange_id == 'upbit':
+            api_url = "https://api.upbit.com/v1/market/all"
+        else:  # bithumb
+            api_url = "https://api.bithumb.com/v1/market/all?isDetails=false"
+        
+        # API 호출
+        response = requests.get(api_url, timeout=10)
+        response.raise_for_status()
+        market_data = response.json()
+        
+        # market 필드 형식: "BTC-KRW" (base-target)
+        market_pattern = f"{base}-{target}"
+        
+        korean_name = None
+        for market_item in market_data:
+            if market_item.get('market') == market_pattern:
+                korean_name = market_item.get('korean_name', '')
+                break
+        
+        if not korean_name:
+            logger.debug(f"⚠️ {exchange_id}에서 {base}-{target}에 대한 한국어 이름을 찾을 수 없음")
+            return []
+        
+        # 한국어 키워드 생성 (첫 번째 문자부터 시작)
+        kr_keywords = [korean_name[0:i+1] for i in range(len(korean_name))]
+        
+        logger.debug(f"✅ {exchange_id} {base}-{target} 한국어 키워드 생성: {kr_keywords}")
+        return kr_keywords
+        
+    except Exception as e:
+        logger.warning(f"⚠️ {exchange_id} 한국어 키워드 생성 실패: {e}")
+        return []
+
 # ----------------- CoinGecko API를 사용한 거래소 티커/페어 수집 -----------------
 def collect_exchange_tickers():
     # 작업 시작 시 new_tickers만 false로 설정 (기존 필드 유지)
@@ -512,12 +553,14 @@ def collect_exchange_tickers():
                     pair_no_slash = f"{base}{target}"
                     keywords = [pair_no_slash[0:i+1] for i in range(len(pair_no_slash))]
                     
+                    # 한국어 키워드 생성 (upbit, bithumb만)
+                    kr_keywords = get_korean_keywords(exchange_id, base, target)
+                    
                     # 중복 체크를 위한 로깅
                     logger.debug(f"📝 {exchange_id} 티커 처리: {base}_{target}")
                     
-                    # 배치에 추가
-                    doc_ref = db.collection(tickers_collection).document(doc_id)
-                    batch.set(doc_ref, {
+                    # 배치에 추가할 데이터 준비
+                    ticker_data = {
                         "exchange_id": exchange_id,
                         "exchange_name": exchange_name,
                         "exchange_image": exchange_image,
@@ -531,7 +574,17 @@ def collect_exchange_tickers():
                         "timestamp": kst.strftime("%Y%m%d"),
                         "trust_score_rank": trust_score_rank,
                         "source": "coingecko"
-                    })
+                    }
+                    
+                    # 한국어 키워드가 있으면 추가
+                    if kr_keywords:
+                        ticker_data["kr_keywords"] = kr_keywords
+                        # 한국어 이름도 추가 (kr_keywords의 마지막 요소)
+                        ticker_data["korean_name"] = kr_keywords[-1] if kr_keywords else ""
+                    
+                    # 배치에 추가
+                    doc_ref = db.collection(tickers_collection).document(doc_id)
+                    batch.set(doc_ref, ticker_data)
                     
                     all_exchange_data.append({
                         "exchange_id": exchange_id,
@@ -898,13 +951,20 @@ def create_exchanges_documents():
             target = doc_data.get('target', '')
             if base and target:
                 ticker_key = f"{base}_{target}"
-                exchanges_data[exchange_id]['tickers'][ticker_key] = {
+                ticker_info = {
                     'coin_id': doc_data.get('coin_id', ''),
                     'base': base,
                     'target': target,
                     'trade_url': doc_data.get('trade_url', ''),
                     'keywords': doc_data.get('keywords', [])
                 }
+                
+                # 한국어 키워드가 있으면 추가
+                if doc_data.get('kr_keywords'):
+                    ticker_info['kr_keywords'] = doc_data.get('kr_keywords', [])
+                    ticker_info['korean_name'] = doc_data.get('korean_name', '')
+                
+                exchanges_data[exchange_id]['tickers'][ticker_key] = ticker_info
         
         logger.info(f"📊 총 {len(exchanges_data)}개 거래소 데이터 수집 완료")
         
