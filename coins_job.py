@@ -228,6 +228,8 @@ def delete_old_documents_from_collections():
 
 
 # ----------------- 한국어 키워드 생성 함수 -----------------
+_kr_market_cache = {}
+
 def get_korean_keywords(exchange_id, base, target):
     """한국 거래소(upbit, bithumb)의 경우 한국어 키워드 생성 (KRW 페어만)"""
     if exchange_id not in ['upbit', 'bithumb'] or target != 'KRW':
@@ -241,18 +243,32 @@ def get_korean_keywords(exchange_id, base, target):
             api_url = "https://api.bithumb.com/v1/market/all?isDetails=false"
         
         # API 호출
-        response = requests.get(api_url, timeout=10)
-        response.raise_for_status()
-        market_data = response.json()
+        cache_key = api_url
+        raw = _kr_market_cache.get(cache_key)
+        if raw is None:
+            response = requests.get(api_url, timeout=10)
+            response.raise_for_status()
+            raw = response.json()
+            _kr_market_cache[cache_key] = raw
+        # Upbit: list, Bithumb: {data: [...]}
+        if isinstance(raw, dict) and 'data' in raw:
+            market_data = raw.get('data') or []
+        else:
+            market_data = raw if isinstance(raw, list) else []
         
-        # market 필드 형식: "BTC-KRW" (base-target)
-        market_pattern = f"{base}-{target}"
+        # KRW 페어는 API의 market 형식이 target-base 이므로 'KRW-{base}'로 매칭
+        market_pattern = f"KRW-{base}"
         
         korean_name = None
         for market_item in market_data:
-            if market_item.get('market') == market_pattern:
-                korean_name = market_item.get('korean_name', '')
-                break
+            try:
+                market_field = market_item.get('market')
+                if market_field == market_pattern:
+                    korean_name = (market_item.get('korean_name') or '').strip()
+                    break
+            except AttributeError:
+                # market_item가 dict가 아닐 경우 방어
+                continue
         
         if not korean_name:
             logger.debug(f"⚠️ {exchange_id}에서 {base}-{target}에 대한 한국어 이름을 찾을 수 없음")
@@ -553,9 +569,6 @@ def collect_exchange_tickers():
                     pair_no_slash = f"{base}{target}"
                     keywords = [pair_no_slash[0:i+1] for i in range(len(pair_no_slash))]
                     
-                    # 한국어 키워드 생성 (upbit, bithumb만)
-                    kr_keywords = get_korean_keywords(exchange_id, base, target)
-                    
                     # 중복 체크를 위한 로깅
                     logger.debug(f"📝 {exchange_id} 티커 처리: {base}_{target}")
                     
@@ -575,12 +588,6 @@ def collect_exchange_tickers():
                         "trust_score_rank": trust_score_rank,
                         "source": "coingecko"
                     }
-                    
-                    # 한국어 키워드가 있으면 추가
-                    if kr_keywords:
-                        ticker_data["kr_keywords"] = kr_keywords
-                        # 한국어 이름도 추가 (kr_keywords의 마지막 요소)
-                        ticker_data["korean_name"] = kr_keywords[-1] if kr_keywords else ""
                     
                     # 배치에 추가
                     doc_ref = db.collection(tickers_collection).document(doc_id)
@@ -959,10 +966,20 @@ def create_exchanges_documents():
                     'keywords': doc_data.get('keywords', [])
                 }
                 
-                # 한국어 키워드가 있으면 추가
-                if doc_data.get('kr_keywords'):
-                    ticker_info['kr_keywords'] = doc_data.get('kr_keywords', [])
+                # 한국어 키워드: tickers에 없으면 exchanges 단계에서 생성 (upbit/bithumb + KRW만)
+                kr_keywords_existing = doc_data.get('kr_keywords') or []
+                if kr_keywords_existing:
+                    ticker_info['kr_keywords'] = kr_keywords_existing
                     ticker_info['korean_name'] = doc_data.get('korean_name', '')
+                else:
+                    if exchange_id in ['upbit', 'bithumb'] and target == 'KRW':
+                        try:
+                            kr_keywords_new = get_korean_keywords(exchange_id, base, target)
+                            if kr_keywords_new:
+                                ticker_info['kr_keywords'] = kr_keywords_new
+                                ticker_info['korean_name'] = kr_keywords_new[-1]
+                        except Exception as _:
+                            pass
                 
                 exchanges_data[exchange_id]['tickers'][ticker_key] = ticker_info
         
@@ -1123,84 +1140,84 @@ def delete_all_exchanges_documents():
             logger.error(f"❌ [임시] exchanges 폴백 삭제도 실패: {fallback_error}")
             return 0
 
-# ----------------- 기존 exchanges 삭제 함수 (주석처리) -----------------
-# def delete_old_exchanges_documents():
-#     """Delete exchanges documents older than exchanges_version in status (3일 전부터 삭제)"""
-#     logger.info("🗑️ exchanges 컬렉션에서 이전 버전 문서 삭제 시작")
-#     
-#     try:
-#         # status 컬렉션에서 exchanges_version 확인
-#         status_ref = db.collection('status').document('batch')
-#         status_data = status_ref.get().to_dict()
-#         exchanges_version = status_data.get('exchanges_version', '')
-#         
-#         if not exchanges_version:
-#             logger.warning("⚠️ exchanges_version이 없어 삭제 작업을 건너뜁니다")
-#             return 0
-#         
-#         # exchanges_version으로부터 3일 전 날짜 계산
-#         try:
-#             version_date = datetime.strptime(exchanges_version, '%Y%m%d')
-#             cutoff_date = version_date - timedelta(days=3)  # 3일 전
-#             cutoff_str = cutoff_date.strftime('%Y%m%d')
-#         except ValueError:
-#             logger.error(f"❌ exchanges_version 형식 오류: {exchanges_version}")
-#             return 0
-#         
-#         logger.info(f"🗑️ exchanges 컬렉션 정리 시작 (exchanges_version: {exchanges_version}, cutoff: {cutoff_str})")
-#         
-#         collection_ref = db.collection('exchanges')
-#         deleted_count = 0
-#         batch = db.batch()
-#         batch_size = 0
-#         max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
-#         
-#         for doc in collection_ref.stream():
-#             doc_data = doc.to_dict()
-#             doc_timestamp = doc_data.get('timestamp', '')
-#             
-#             # exchanges_version으로부터 3일 전보다 이전인 문서 삭제
-#             if doc_timestamp and doc_timestamp <= cutoff_str:
-#                 batch.delete(doc.reference)
-#                 deleted_count += 1
-#                 batch_size += 1
-#                 
-#                 # 배치 크기 제한에 도달하면 커밋
-#                 if batch_size >= max_batch_size:
-#                     batch.commit()
-#                     logger.info(f"🔄 exchanges 이전 버전 문서 배치 삭제 진행: {deleted_count}개")
-#                     batch = db.batch()
-#                     batch_size = 0
-#         
-#         # 남은 문서들 커밋
-#         if batch_size > 0:
-#             batch.commit()
-#         
-#         logger.info(f"✅ exchanges 컬렉션 이전 버전 문서 삭제 완료: {deleted_count}개 (기준: {exchanges_version}, cutoff: {cutoff_str})")
-#         return deleted_count
-#         
-#     except Exception as e:
-#         logger.error(f"❌ exchanges 컬렉션 이전 버전 문서 삭제 실패: {e}")
-#         # 개별 문서 삭제로 폴백 시도
-#         try:
-#             logger.info(f"🔄 exchanges 개별 문서 삭제로 폴백 시도")
-#             collection_ref = db.collection('exchanges')
-#             fallback_deleted = 0
-#             
-#             for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
-#                 doc_data = doc.to_dict()
-#                 doc_timestamp = doc_data.get('timestamp', '')
-#                 
-#                 if doc_timestamp and doc_timestamp <= cutoff_str:
-#                     doc.reference.delete()
-#                     fallback_deleted += 1
-#             
-#             logger.info(f"✅ exchanges 폴백 삭제 성공: {fallback_deleted}개")
-#             return fallback_deleted
-#             
-#         except Exception as fallback_error:
-#             logger.error(f"❌ exchanges 폴백 삭제도 실패: {fallback_error}")
-#             return 0
+# ----------------- 기존 exchanges 삭제 함수 (복원) -----------------
+def delete_old_exchanges_documents():
+    """Delete exchanges documents older than exchanges_version in status (3일 전부터 삭제)"""
+    logger.info("🗑️ exchanges 컬렉션에서 이전 버전 문서 삭제 시작")
+    
+    try:
+        # status 컬렉션에서 exchanges_version 확인
+        status_ref = db.collection('status').document('batch')
+        status_data = status_ref.get().to_dict()
+        exchanges_version = status_data.get('exchanges_version', '')
+        
+        if not exchanges_version:
+            logger.warning("⚠️ exchanges_version이 없어 삭제 작업을 건너뜁니다")
+            return 0
+        
+        # exchanges_version으로부터 3일 전 날짜 계산
+        try:
+            version_date = datetime.strptime(exchanges_version, '%Y%m%d')
+            cutoff_date = version_date - timedelta(days=3)  # 3일 전
+            cutoff_str = cutoff_date.strftime('%Y%m%d')
+        except ValueError:
+            logger.error(f"❌ exchanges_version 형식 오류: {exchanges_version}")
+            return 0
+        
+        logger.info(f"🗑️ exchanges 컬렉션 정리 시작 (exchanges_version: {exchanges_version}, cutoff: {cutoff_str})")
+        
+        collection_ref = db.collection('exchanges')
+        deleted_count = 0
+        batch = db.batch()
+        batch_size = 0
+        max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
+        
+        for doc in collection_ref.stream():
+            doc_data = doc.to_dict()
+            doc_timestamp = doc_data.get('timestamp', '')
+            
+            # exchanges_version으로부터 3일 전보다 이전인 문서 삭제
+            if doc_timestamp and doc_timestamp <= cutoff_str:
+                batch.delete(doc.reference)
+                deleted_count += 1
+                batch_size += 1
+                
+                # 배치 크기 제한에 도달하면 커밋
+                if batch_size >= max_batch_size:
+                    batch.commit()
+                    logger.info(f"🔄 exchanges 이전 버전 문서 배치 삭제 진행: {deleted_count}개")
+                    batch = db.batch()
+                    batch_size = 0
+        
+        # 남은 문서들 커밋
+        if batch_size > 0:
+            batch.commit()
+        
+        logger.info(f"✅ exchanges 컬렉션 이전 버전 문서 삭제 완료: {deleted_count}개 (기준: {exchanges_version}, cutoff: {cutoff_str})")
+        return deleted_count
+        
+    except Exception as e:
+        logger.error(f"❌ exchanges 컬렉션 이전 버전 문서 삭제 실패: {e}")
+        # 개별 문서 삭제로 폴백 시도
+        try:
+            logger.info(f"🔄 exchanges 개별 문서 삭제로 폴백 시도")
+            collection_ref = db.collection('exchanges')
+            fallback_deleted = 0
+            
+            for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
+                doc_data = doc.to_dict()
+                doc_timestamp = doc_data.get('timestamp', '')
+                
+                if doc_timestamp and doc_timestamp <= cutoff_str:
+                    doc.reference.delete()
+                    fallback_deleted += 1
+            
+            logger.info(f"✅ exchanges 폴백 삭제 성공: {fallback_deleted}개")
+            return fallback_deleted
+            
+        except Exception as fallback_error:
+            logger.error(f"❌ exchanges 폴백 삭제도 실패: {fallback_error}")
+            return 0
 
 
 # ----------------- 타임아웃 처리 함수 -----------------
@@ -1293,10 +1310,8 @@ if __name__ == "__main__":
             delete_old_collections("completed_exchanges_")  # completed_exchanges_날짜 컬렉션만 삭제
             delete_old_documents_from_collections()  # tickers, coins 컬렉션에서 오래된 문서 삭제
             
-            # [임시] exchanges 컬렉션의 모든 문서 즉시 삭제
-            logger.info("⚠️ [임시] exchanges 컬렉션의 모든 문서를 즉시 삭제합니다")
-            deleted_exchanges_count = delete_all_exchanges_documents()
-            logger.info(f"✅ [임시] exchanges 컬렉션 삭제 완료: {deleted_exchanges_count}개 문서")
+            # exchanges 컬렉션 이전 버전 문서만 정리 (주석 처리되었던 로직 사용)
+            deleted_exchanges_count = delete_old_exchanges_documents()
             
             # 기존 exchanges 삭제 로직은 주석처리됨
             # delete_old_exchanges_documents()  # exchanges 컬렉션에서 오래된 문서 삭제
