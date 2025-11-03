@@ -31,7 +31,7 @@ else:
     raise ValueError("Firebase 서비스 계정 키를 찾을 수 없습니다. FIREBASE_SERVICE_ACCOUNT_JSON 환경변수 또는 /secrets/SERVICE_ACCOUNT_KEY 파일을 확인해주세요.")
 
 # ----------------- CoinGecko API 설정 -----------------
-# CoinGecko API를 사용하여 상위 100개 거래소 처리   
+# CoinGecko API를 사용하여 상위 20개 거래소 처리   
 # ----------------- 컬렉션 이름과 날짜 -----------------
 today_str = kst.strftime("%Y%m%d")
 tickers_collection = "tickers"  # 날짜 제거, 단일 컬렉션 사용
@@ -104,8 +104,6 @@ def delete_old_collections(prefix):
                             deleted_count += 1
                         except Exception as fallback_error:
                             logger.error(f"❌ 폴백 삭제도 실패: {col_id} - {fallback_error}")
-                else:
-                    logger.info(f"📅 컬렉션 유지: {col_id} (날짜: {date_part})")
             else:
                 logger.warning(f"⚠️ 잘못된 날짜 형식: {col_id}")
     
@@ -344,7 +342,6 @@ def collect_exchange_tickers():
         # country가 null인 거래소는 제외하되, kucoin은 예외로 포함
         filtered_exchanges = []
         excluded_count = 0
-        kucoin_included = False
         
         for exchange in sorted_exchanges:
             country = exchange.get('country')
@@ -353,16 +350,10 @@ def collect_exchange_tickers():
             # country가 null이 아니거나, kucoin인 경우만 포함
             if country is not None or exchange_id == 'kucoin':
                 filtered_exchanges.append(exchange)
-                if exchange_id == 'kucoin':
-                    kucoin_included = True
             else:
                 excluded_count += 1
         
         logger.info(f"🔍 필터링 결과: {len(filtered_exchanges)}개 거래소 포함, {excluded_count}개 제외")
-        if kucoin_included:
-            logger.info("✅ kucoin 거래소 포함됨")
-        else:
-            logger.warning("⚠️ kucoin 거래소가 필터링에서 제외됨")
         
         # 선별된 거래소: upbit, bithumb, binance, bybit_spot, okex,
         #  kucoin, huobi, gate, bitget, mxc,
@@ -373,16 +364,6 @@ def collect_exchange_tickers():
                         'kraken', 'crypto_com', 'gdax', 'bingx', 'bitstamp',
                         'gemini', 'bitmart', 'digifinex', 'poloniex', 'lbank'
                         ]
-        
-        # 수집된 거래소 ID 목록 로깅
-        collected_exchange_ids = [ex.get('id') for ex in filtered_exchanges]
-        logger.info(f"📋 수집된 거래소 ID 목록: {collected_exchange_ids[:50]}...")  # 처음 50개만 표시
-        
-        # Poloniex가 수집되었는지 확인
-        if 'poloniex' in collected_exchange_ids:
-            logger.info("✅ Poloniex 거래소가 수집됨")
-        else:
-            logger.warning("⚠️ Poloniex 거래소가 수집되지 않음")
         
         # exchanges_ids 리스트 순서대로 거래소 정렬
         exchanges_detail = []
@@ -746,6 +727,18 @@ def collect_exchange_tickers():
         except Exception as e:
             logger.error(f"❌ batch_status 업데이트 실패: {e}")
     
+    # tickers 작업이 성공적으로 완료된 경우, exchanges 컬렉션 생성 자동 실행
+    if len(completed_exchanges) > 0:
+        logger.info("🔄 tickers 작업 완료 - exchanges 컬렉션 생성 시작")
+        try:
+            processed_exchanges, created_documents = create_exchanges_documents()
+            logger.info(f"✅ exchanges 컬렉션 생성 완료: {processed_exchanges}개 거래소, {created_documents}개 문서")
+        except Exception as e:
+            logger.error(f"❌ exchanges 컬렉션 생성 실패: {e}")
+            # exchanges 생성 실패해도 tickers 결과는 반환
+    else:
+        logger.warning("⚠️ tickers 작업이 완료되지 않아 exchanges 컬렉션 생성 건너뜀")
+    
     return all_exchange_data, completed_exchanges, failed_exchanges
 
 # ----------------- coins 컬렉션에서 기존 문서 삭제 -----------------
@@ -1067,7 +1060,6 @@ def create_exchanges_documents():
                 }, merge=True)
                 logger.info(f"✅ batch_status exchanges 업데이트: {kst.strftime('%Y%m%d')} (버전 정보 포함)")
                 logger.info(f"📊 변환 통계 - 처리: {processed_exchanges}개 거래소, 생성: {created_documents}개 문서")
-                logger.info("ℹ️ 이전 버전 exchanges 문서는 cleanup 모드에서 정리됩니다")
                 
             except Exception as e:
                 logger.error(f"❌ batch_status 업데이트 실패: {e}")
@@ -1288,11 +1280,6 @@ if __name__ == "__main__":
             processed_count = collect_coingecko_top_coins()
             logger.info(f"✅ CoinGecko 코인 데이터 수집 완료: {processed_count}개 코인")
 
-        elif run_mode == 'exchanges':
-            logger.info("🔄 tickers → exchanges 변환 시작 (RUN_MODE=exchanges)")
-            processed_exchanges, created_documents = create_exchanges_documents()
-            logger.info(f"✅ exchanges 변환 완료: {processed_exchanges}개 거래소, {created_documents}개 문서")
-
         elif run_mode == 'cleanup':
             logger.info("   오래된 컬렉션 정리 시작 (RUN_MODE=cleanup)")
             
@@ -1307,14 +1294,9 @@ if __name__ == "__main__":
                 logger.error(f"❌ batch_status 초기화 실패: {e}")
             
             # cleanup 작업 실행
-            delete_old_collections("completed_exchanges_")  # completed_exchanges_날짜 컬렉션만 삭제
-            delete_old_documents_from_collections()  # tickers, coins 컬렉션에서 오래된 문서 삭제
-            
-            # exchanges 컬렉션 이전 버전 문서만 정리 (주석 처리되었던 로직 사용)
+            delete_old_collections("completed_exchanges_")
+            delete_old_documents_from_collections()
             deleted_exchanges_count = delete_old_exchanges_documents()
-            
-            # 기존 exchanges 삭제 로직은 주석처리됨
-            # delete_old_exchanges_documents()  # exchanges 컬렉션에서 오래된 문서 삭제
             
             # cleanup 작업 성공 시 batch_status 업데이트
             try:
