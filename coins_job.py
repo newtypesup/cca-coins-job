@@ -1134,7 +1134,7 @@ def delete_all_exchanges_documents():
 
 # ----------------- 기존 exchanges 삭제 함수 (복원) -----------------
 def delete_old_exchanges_documents():
-    """Delete exchanges documents older than exchanges_version in status (3일 전부터 삭제)"""
+    """Delete exchanges documents older than exchanges_version in status (2일 전부터 삭제)"""
     logger.info("🗑️ exchanges 컬렉션에서 이전 버전 문서 삭제 시작")
     
     try:
@@ -1147,10 +1147,10 @@ def delete_old_exchanges_documents():
             logger.warning("⚠️ exchanges_version이 없어 삭제 작업을 건너뜁니다")
             return 0
         
-        # exchanges_version으로부터 3일 전 날짜 계산
+        # exchanges_version으로부터 2일 전 날짜 계산
         try:
             version_date = datetime.strptime(exchanges_version, '%Y%m%d')
-            cutoff_date = version_date - timedelta(days=3)  # 3일 전
+            cutoff_date = version_date - timedelta(days=2)  # 2일 전
             cutoff_str = cutoff_date.strftime('%Y%m%d')
         except ValueError:
             logger.error(f"❌ exchanges_version 형식 오류: {exchanges_version}")
