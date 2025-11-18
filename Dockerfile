@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
 
 # 앱 소스 복사
 COPY coins_job.py .
+COPY exchange_urls.py .
 
 # 실행
 CMD ["python", "coins_job.py"]

@@ -1,5 +1,4 @@
 import requests
-import pandas as pd
 import time
 from datetime import datetime, timedelta, timezone
 import logging
@@ -7,8 +6,10 @@ import os
 import firebase_admin # type: ignore
 from firebase_admin import credentials, firestore # type: ignore
 import json
+from typing import Dict, Optional, Tuple
+from exchange_urls import get_exchange_api_url
 
-kst =  datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=9)))
+kst = datetime.now(timezone.utc).astimezone(timezone(timedelta(hours=9)))
 # ----------------- 로깅 설정 -----------------
 logger = logging.getLogger()
 logger.setLevel(logging.INFO)
@@ -39,15 +40,76 @@ coins_collection = "coins"      # 날짜 제거, 단일 컬렉션 사용
 failed_collection = f"failed_exchanges_{today_str}"
 completed_collection = f"completed_exchanges_{today_str}"
 
+# ----------------- 상수 정의 (반복 사용 값 통일) -----------------
+# 선별된 20개 거래소 목록 (순서 중요)
+SELECTED_EXCHANGE_IDS = [
+    'upbit', 'bithumb', 'binance', 'bybit_spot', 'okex',
+    'kucoin', 'huobi', 'gate', 'bitget', 'mxc',
+    'kraken', 'crypto_com', 'gdax', 'bingx', 'bitstamp',
+    'gemini', 'bitmart', 'digifinex', 'poloniex', 'lbank'
+]
+
+# Firestore 배치 처리 상수
+MAX_BATCH_SIZE = 250  # Firestore 배치 제한 (안정성과 속도 균형)
+MAX_BATCH_SIZE_LARGE = 500  # 대량 삭제용 배치 크기
+
+# API 호출 상수
+API_TIMEOUT = 10  # API 호출 타임아웃 (초)
+PING_DELAY = 0.5  # API 상태 확인 간 대기 시간 (초)
+
+# CoinGecko API 상수
+COINGECKO_MAX_PAGES = 2  # CoinGecko 거래소 리스트 최대 페이지 수
+COINGECKO_PER_PAGE = 200  # 페이지당 거래소 수
+COINGECKO_TICKER_MAX_PAGES = 50  # 거래소별 티커 최대 페이지 수
+COINGECKO_TICKER_PER_PAGE = 100  # 페이지당 티커 수
+COINGECKO_COIN_PER_PAGE = 250  # 코인 수집 페이지당 코인 수
+
+# 대기 시간 상수 (초)
+UPBIT_PAGE_DELAY = 16  # Upbit 첫 페이지 대기 시간
+UPBIT_PAGE_INTERVAL = 31  # Upbit 페이지 간 대기 시간
+UPBIT_PAGE_EXTRA_DELAY = 70  # Upbit 4페이지마다 추가 대기
+UPBIT_EXCHANGE_DELAY = 30  # Upbit 거래소 간 대기 시간
+OTHER_EXCHANGE_PAGE_DELAY = 16  # 다른 거래소 페이지 간 대기 시간
+OTHER_EXCHANGE_PAGE_EXTRA_DELAY = 70  # 다른 거래소 5페이지마다 추가 대기
+OTHER_EXCHANGE_DELAY = 15  # 다른 거래소 간 대기 시간
+COINGECKO_PAGE_DELAY = 2  # CoinGecko 페이지 간 대기 시간
+COINGECKO_COIN_PAGE_DELAY = 15  # CoinGecko 코인 페이지 간 대기 시간
+QUERY_DELAY = 1  # 쿼리 지연 대응을 위한 대기 시간 (초)
+
+# 재시도 및 타임아웃 상수
+MAX_RETRIES = 3  # 페이지 수집 최대 재시도 횟수
+COINGECKO_RETRY_TIMEOUT = 30  # CoinGecko 재시도 함수 타임아웃 (초)
+COINGECKO_RETRIES = 5  # CoinGecko 재시도 횟수
+COINGECKO_BACKOFF_FACTOR = 2  # CoinGecko 재시도 백오프 배수
+COINGECKO_INITIAL_DELAY = 1  # CoinGecko 재시도 초기 지연 (초)
+
+# 데이터 보관 기간 상수 (일)
+COMPLETED_EXCHANGES_RETENTION_DAYS = 3  # completed_exchanges 보관 기간
+FAILED_EXCHANGES_RETENTION_DAYS = 7  # failed_exchanges 보관 기간
+TICKERS_RETENTION_DAYS = 100  # tickers 보관 기간
+COINS_RETENTION_DAYS = 14  # coins 보관 기간
+EXCHANGES_RETENTION_DAYS = 2  # exchanges 보관 기간 (버전 기준)
+
+# 코인 수집 상수
+COINGECKO_COIN_MAX_PAGES = 8  # 코인 수집 최대 페이지 수 (8페이지 × 250개 = 2000개)
+
+# Firestore 문서 크기 제한 상수
+MAX_TICKERS_PER_DOC = 800  # exchanges 문서당 최대 티커 수 (기본값)
+MAX_DOC_SIZE_BYTES = 900000  # Firestore 문서 최대 크기 (900KB, 여유있게)
+MIN_TICKERS_PER_DOC = 100  # exchanges 문서당 최소 티커 수
+
+# 폴백 처리 상수
+FALLBACK_LIMIT = 100  # 폴백 시 문서 제한 개수
+
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
     # completed_exchanges_ 컬렉션은 3일 전부터 삭제, failed_exchanges_는 7일 전부터 삭제
     if prefix == "completed_exchanges_":
-        cutoff_date = kst - timedelta(days=3)  # 3일 전
+        cutoff_date = kst - timedelta(days=COMPLETED_EXCHANGES_RETENTION_DAYS)
     elif prefix == "failed_exchanges_":
-        cutoff_date = kst - timedelta(days=7)  # 일주일 전
+        cutoff_date = kst - timedelta(days=FAILED_EXCHANGES_RETENTION_DAYS)
     else:
-        cutoff_date = kst - timedelta(days=3)  # 3일 전
+        cutoff_date = kst - timedelta(days=COMPLETED_EXCHANGES_RETENTION_DAYS)
     cutoff_str = cutoff_date.strftime("%Y%m%d")
     logger.info(f"🗑️ 오래된 컬렉션 정리 시작 (prefix: {prefix}, cutoff: {cutoff_str})")
     
@@ -72,7 +134,6 @@ def delete_old_collections(prefix):
                         doc_count = 0
                         batch = db.batch()
                         batch_size = 0
-                        max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
                         
                         for doc in col.stream():
                             batch.delete(doc.reference)
@@ -80,7 +141,7 @@ def delete_old_collections(prefix):
                             batch_size += 1
                             
                             # 배치 크기 제한에 도달하면 커밋
-                            if batch_size >= max_batch_size:
+                            if batch_size >= MAX_BATCH_SIZE:
                                 batch.commit()
                                 logger.info(f"🔄 배치 삭제 진행: {col_id} ({doc_count}개 문서)")
                                 batch = db.batch()
@@ -97,7 +158,7 @@ def delete_old_collections(prefix):
                         # 개별 문서 삭제로 폴백 시도
                         try:
                             logger.info(f"🔄 개별 문서 삭제로 폴백 시도: {col_id}")
-                            docs = col.limit(100).stream()  # 제한된 개수로 시도
+                            docs = col.limit(FALLBACK_LIMIT).stream()  # 제한된 개수로 시도
                             for doc in docs:
                                 doc.reference.delete()
                             logger.info(f"✅ 폴백 삭제 성공: {col_id}")
@@ -129,7 +190,7 @@ def delete_old_documents_from_collections():
         if tickers_version:
             try:
                 tickers_version_date = datetime.strptime(tickers_version, '%Y%m%d')
-                tickers_cutoff_date = tickers_version_date - timedelta(days=100)  # 100일 전
+                tickers_cutoff_date = tickers_version_date - timedelta(days=TICKERS_RETENTION_DAYS)
                 tickers_cutoff_str = tickers_cutoff_date.strftime('%Y%m%d')
             except ValueError:
                 logger.error(f"❌ tickers_version 형식 오류: {tickers_version}")
@@ -137,7 +198,7 @@ def delete_old_documents_from_collections():
         if coins_version:
             try:
                 coins_version_date = datetime.strptime(coins_version, '%Y%m%d')
-                coins_cutoff_date = coins_version_date - timedelta(days=14)   # 14일 전
+                coins_cutoff_date = coins_version_date - timedelta(days=COINS_RETENTION_DAYS)
                 coins_cutoff_str = coins_cutoff_date.strftime('%Y%m%d')
             except ValueError:
                 logger.error(f"❌ coins_version 형식 오류: {coins_version}")
@@ -168,7 +229,6 @@ def delete_old_documents_from_collections():
                 deleted_count = 0
                 batch = db.batch()
                 batch_size = 0
-                max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
                 
                 # 컬렉션의 모든 문서를 스트림으로 가져와서 timestamp 확인
                 for doc in collection_ref.stream():
@@ -182,7 +242,7 @@ def delete_old_documents_from_collections():
                         batch_size += 1
                         
                         # 배치 크기 제한에 도달하면 커밋
-                        if batch_size >= max_batch_size:
+                        if batch_size >= MAX_BATCH_SIZE:
                             batch.commit()
                             logger.info(f"🔄 {collection_name} 배치 삭제 진행: {deleted_count}개 문서")
                             batch = db.batch()
@@ -203,7 +263,7 @@ def delete_old_documents_from_collections():
                     collection_ref = db.collection(collection_name)
                     fallback_deleted = 0
                     
-                    for doc in collection_ref.limit(100).stream():  # 제한된 개수로 시도
+                    for doc in collection_ref.limit(FALLBACK_LIMIT).stream():  # 제한된 개수로 시도
                         doc_data = doc.to_dict()
                         doc_timestamp = doc_data.get('timestamp', '')
                         
@@ -244,7 +304,7 @@ def get_korean_keywords(exchange_id, base, target):
         cache_key = api_url
         raw = _kr_market_cache.get(cache_key)
         if raw is None:
-            response = requests.get(api_url, timeout=10)
+            response = requests.get(api_url, timeout=API_TIMEOUT)
             response.raise_for_status()
             raw = response.json()
             _kr_market_cache[cache_key] = raw
@@ -282,6 +342,165 @@ def get_korean_keywords(exchange_id, base, target):
         logger.warning(f"⚠️ {exchange_id} 한국어 키워드 생성 실패: {e}")
         return []
 
+# ----------------- 거래소 API 상태 확인 함수 -----------------
+def check_exchange_api_status(exchange_id: str, base: str = 'BTC', target: str = 'USDT') -> Dict:
+    """거래소 API 상태 확인 (응답 시간 및 상태 코드 포함)"""
+    url = get_exchange_api_url(exchange_id, base, target)
+    
+    if not url:
+        return {
+            'exchange_id': exchange_id,
+            'status': 'error',
+            'error': f'Unsupported exchange: {exchange_id}',
+            'url': None,
+            'response_time_ms': None,
+            'status_code': None,
+            'timestamp': kst.isoformat()
+        }
+    
+    try:
+        start_time = time.time()
+        response = requests.get(url, timeout=API_TIMEOUT, headers={'User-Agent': 'CCA-Job/1.0'})
+        response_time = (time.time() - start_time) * 1000  # 밀리초
+        
+        # 응답 상태 확인
+        if response.status_code == 200:
+            # 응답 데이터 유효성 간단 체크
+            try:
+                data = response.json()
+                # 거래소별 응답 형식 확인
+                has_data = False
+                if isinstance(data, list) and len(data) > 0:
+                    has_data = True
+                elif isinstance(data, dict):
+                    # dict 형식 응답 체크
+                    if 'data' in data or 'result' in data or 'tickers' in data:
+                        has_data = True
+                
+                if has_data:
+                    return {
+                        'exchange_id': exchange_id,
+                        'status': 'success',
+                        'url': url,
+                        'response_time_ms': round(response_time, 2),
+                        'status_code': response.status_code,
+                        'timestamp': kst.isoformat()
+                    }
+                else:
+                    return {
+                        'exchange_id': exchange_id,
+                        'status': 'error',
+                        'error': 'Empty or invalid response data',
+                        'url': url,
+                        'response_time_ms': round(response_time, 2),
+                        'status_code': response.status_code,
+                        'timestamp': kst.isoformat()
+                    }
+            except json.JSONDecodeError:
+                return {
+                    'exchange_id': exchange_id,
+                    'status': 'error',
+                    'error': 'Invalid JSON response',
+                    'url': url,
+                    'response_time_ms': round(response_time, 2),
+                    'status_code': response.status_code,
+                    'timestamp': kst.isoformat()
+                }
+        else:
+            return {
+                'exchange_id': exchange_id,
+                'status': 'error',
+                'error': f'HTTP {response.status_code}',
+                'url': url,
+                'response_time_ms': round(response_time, 2),
+                'status_code': response.status_code,
+                'timestamp': kst.isoformat()
+            }
+            
+    except requests.exceptions.Timeout:
+        return {
+            'exchange_id': exchange_id,
+            'status': 'error',
+            'error': 'Request timeout',
+            'url': url,
+            'response_time_ms': None,
+            'status_code': None,
+            'timestamp': kst.isoformat()
+        }
+    except requests.exceptions.ConnectionError:
+        return {
+            'exchange_id': exchange_id,
+            'status': 'error',
+            'error': 'Connection error',
+            'url': url,
+            'response_time_ms': None,
+            'status_code': None,
+            'timestamp': kst.isoformat()
+        }
+    except Exception as e:
+        return {
+            'exchange_id': exchange_id,
+            'status': 'error',
+            'error': str(e),
+            'url': url,
+            'response_time_ms': None,
+            'status_code': None,
+            'timestamp': kst.isoformat()
+        }
+
+# ----------------- 거래소 API 상태 일괄 확인 및 저장 -----------------
+def check_all_exchange_apis(base: str = 'BTC', target: str = 'USDT') -> Dict:
+    """모든 거래소 API 상태 확인 및 status/pings 문서에 저장"""
+    logger.info(f"🔄 거래소 API 상태 확인 시작 (base={base}, target={target})")
+    
+    # 20개 거래소 목록 (상수 사용)
+    exchange_ids = SELECTED_EXCHANGE_IDS
+    
+    ping_results = {}
+    success_count = 0
+    error_count = 0
+    
+    for exchange_id in exchange_ids:
+        logger.info(f"📡 {exchange_id} API 상태 확인 중...")
+        result = check_exchange_api_status(exchange_id, base, target)
+        ping_results[exchange_id] = result
+        
+        if result['status'] == 'success':
+            success_count += 1
+            logger.info(f"✅ {exchange_id}: 성공 ({result['response_time_ms']}ms)")
+        else:
+            error_count += 1
+            logger.warning(f"❌ {exchange_id}: 실패 - {result.get('error', 'Unknown error')}")
+        
+        # API Rate Limit 방지를 위한 짧은 대기
+        time.sleep(PING_DELAY)
+    
+    # status/pings 문서에 저장
+    try:
+        pings_ref = db.collection('status').document('pings')
+        pings_data = {
+            'timestamp': kst.isoformat(),
+            'date': kst.strftime("%Y%m%d"),
+            'base': base,
+            'target': target,
+            'total_exchanges': len(exchange_ids),
+            'success_count': success_count,
+            'error_count': error_count,
+            'results': ping_results
+        }
+        
+        pings_ref.set(pings_data, merge=True)
+        logger.info(f"✅ status/pings 문서 업데이트 완료: 성공 {success_count}개, 실패 {error_count}개")
+        
+    except Exception as e:
+        logger.error(f"❌ status/pings 문서 저장 실패: {e}")
+    
+    return {
+        'success_count': success_count,
+        'error_count': error_count,
+        'results': ping_results
+    }
+
 # ----------------- CoinGecko API를 사용한 거래소 티커/페어 수집 -----------------
 def collect_exchange_tickers():
     # 작업 시작 시 new_tickers만 false로 설정 (기존 필드 유지)
@@ -303,10 +522,9 @@ def collect_exchange_tickers():
     
     all_exchanges = []
     page = 1
-    max_pages = 2  # 최대 2페이지까지 확인
     
-    while page <= max_pages:
-        url = f"https://api.coingecko.com/api/v3/exchanges?per_page=200&page={page}"
+    while page <= COINGECKO_MAX_PAGES:
+        url = f"https://api.coingecko.com/api/v3/exchanges?per_page={COINGECKO_PER_PAGE}&page={page}"
         logger.info(f"📄 페이지 {page} 수집 중...")
         
         try:
@@ -322,8 +540,8 @@ def collect_exchange_tickers():
             logger.info(f"📊 페이지 {page}에서 {len(page_exchanges)}개 거래소 수집")
             
             # 페이지 간 대기
-            if page < max_pages:
-                time.sleep(2)
+            if page < COINGECKO_MAX_PAGES:
+                time.sleep(COINGECKO_PAGE_DELAY)
             
             page += 1
             
@@ -355,15 +573,8 @@ def collect_exchange_tickers():
         
         logger.info(f"🔍 필터링 결과: {len(filtered_exchanges)}개 거래소 포함, {excluded_count}개 제외")
         
-        # 선별된 거래소: upbit, bithumb, binance, bybit_spot, okex,
-        #  kucoin, huobi, gate, bitget, mxc,
-        #  kraken, crypto_com, gdax, bingx, bitstamp,
-        #  gemini, bitmart, digifinex, poloniex, lbank만 선택
-        exchanges_ids = ['upbit', 'bithumb', 'binance', 'bybit_spot', 'okex',
-                        'kucoin', 'huobi', 'gate', 'bitget', 'mxc',
-                        'kraken', 'crypto_com', 'gdax', 'bingx', 'bitstamp',
-                        'gemini', 'bitmart', 'digifinex', 'poloniex', 'lbank'
-                        ]
+        # 선별된 거래소 목록 사용 (상수)
+        exchanges_ids = SELECTED_EXCHANGE_IDS
         
         # exchanges_ids 리스트 순서대로 거래소 정렬
         exchanges_detail = []
@@ -417,25 +628,23 @@ def collect_exchange_tickers():
             # 거래소별 티커/페어 데이터 가져오기 (페이징 적용)
             all_tickers = []
             page = 1
-            max_pages = 50  # 대형 거래소를 고려하여 충분히 많은 페이지 시도
             exchange_collection_completed = False
             
-            while page <= max_pages and not exchange_collection_completed:
+            while page <= COINGECKO_TICKER_MAX_PAGES and not exchange_collection_completed:
                 ticker_url = f"https://api.coingecko.com/api/v3/exchanges/{exchange_id}/tickers?page={page}"
                 
-                # Upbit 전용 대기 시간 적용 (원본 기준 2배)
+                # Upbit 전용 대기 시간 적용
                 if exchange_id == 'upbit':
-                    time.sleep(16)  # Upbit는 16초 대기
+                    time.sleep(UPBIT_PAGE_DELAY)
                 
                 # 페이지 수집 재시도 로직
                 page_success = False
                 retry_count = 0
-                max_retries = 3
                 
-                while retry_count <= max_retries and not page_success:
+                while retry_count <= MAX_RETRIES and not page_success:
                     try:
                         if retry_count > 0:
-                            logger.warning(f"⚠️ {exchange_id} 페이지 {page} 재시도 {retry_count}/{max_retries}")
+                            logger.warning(f"⚠️ {exchange_id} 페이지 {page} 재시도 {retry_count}/{MAX_RETRIES}")
                         
                         response = requests.get(ticker_url)
                         response.raise_for_status()
@@ -449,8 +658,8 @@ def collect_exchange_tickers():
                         
                         all_tickers.extend(page_tickers)
                         
-                        # 마지막 페이지인지 확인 (페이지당 최대 100개이므로 100개 미만이면 마지막 페이지)
-                        if len(page_tickers) < 100:
+                        # 마지막 페이지인지 확인 (페이지당 최대 티커 수 미만이면 마지막 페이지)
+                        if len(page_tickers) < COINGECKO_TICKER_PER_PAGE:
                             exchange_collection_completed = True
                             page_success = True
                             break
@@ -458,28 +667,28 @@ def collect_exchange_tickers():
                         page_success = True
                         page += 1
                         
-                        # 페이지 간 대기 (원본 기준: Upbit만 2배 적용)
-                        if page <= max_pages and not exchange_collection_completed:
+                        # 페이지 간 대기
+                        if page <= COINGECKO_TICKER_MAX_PAGES and not exchange_collection_completed:
                             if exchange_id == 'upbit':
-                                time.sleep(31)  # Upbit는 31초 대기
-                                # 4페이지마다 70초 추가 대기 (70초 × 2)
+                                time.sleep(UPBIT_PAGE_INTERVAL)
+                                # 4페이지마다 추가 대기
                                 if page % 4 == 0:
-                                    time.sleep(70)
+                                    time.sleep(UPBIT_PAGE_EXTRA_DELAY)
                             else:
-                                time.sleep(16)  # 다른 거래소는 원본 16초 대기
-                                # 5페이지마다 70초 추가 대기
+                                time.sleep(OTHER_EXCHANGE_PAGE_DELAY)
+                                # 5페이지마다 추가 대기
                                 if page % 5 == 0:
-                                    time.sleep(70)
+                                    time.sleep(OTHER_EXCHANGE_PAGE_EXTRA_DELAY)
                         
                     except Exception as page_error:
                         retry_count += 1
-                        if retry_count <= max_retries:
-                            logger.warning(f"⚠️ {exchange_id} 페이지 {page} 수집 실패 (시도 {retry_count}/{max_retries + 1}): {page_error}")
-                            # 재시도 간 대기 (원본 기준: Upbit만 2배 적용)
+                        if retry_count <= MAX_RETRIES:
+                            logger.warning(f"⚠️ {exchange_id} 페이지 {page} 수집 실패 (시도 {retry_count}/{MAX_RETRIES + 1}): {page_error}")
+                            # 재시도 간 대기
                             if exchange_id == 'upbit':
-                                time.sleep(32)  # Upbit는 16초 × 2 = 32초 대기
+                                time.sleep(UPBIT_PAGE_DELAY * 2)
                             else:
-                                time.sleep(16)  # 다른 거래소는 원본 16초 대기
+                                time.sleep(OTHER_EXCHANGE_PAGE_DELAY)
                         else:
                             logger.error(f"❌ {exchange_id} 페이지 {page} 최종 실패 (최대 재시도 횟수 초과): {page_error}")
                             
@@ -491,7 +700,7 @@ def collect_exchange_tickers():
                                 'exchange_url': exchange_url,
                                 'exchange_country': exchange_country,
                                 'trust_score_rank': trust_score_rank,
-                                'error': f'Page {page} collection failed after {max_retries} retries: {str(page_error)}',
+                                'error': f'Page {page} collection failed after {MAX_RETRIES} retries: {str(page_error)}',
                                 'failed_page': page,
                                 'timestamp': kst.strftime("%Y%m%d")
                             }
@@ -530,7 +739,6 @@ def collect_exchange_tickers():
             processed_pairs = 0
             batch = db.batch()
             batch_size = 0
-            max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
             
             for ticker in all_tickers:
                 try:
@@ -590,7 +798,7 @@ def collect_exchange_tickers():
                     batch_size += 1
                     
                     # 배치 크기 제한에 도달하면 커밋
-                    if batch_size >= max_batch_size:
+                    if batch_size >= MAX_BATCH_SIZE:
                         try:
                             batch.commit()
                             logger.debug(f"✅ {exchange_id} 배치 커밋 성공: {batch_size}개")
@@ -612,7 +820,7 @@ def collect_exchange_tickers():
                     logger.error(f"❌ {exchange_id} 최종 배치 커밋 실패: {final_commit_error}")
             
             # 쿼리 지연 대응을 위한 대기
-            time.sleep(1)
+            time.sleep(QUERY_DELAY)
             
             # 실제 저장된 문서 수 확인 (안전한 방식)
             actual_saved_count = 0
@@ -677,11 +885,11 @@ def collect_exchange_tickers():
             # 실패한 거래소 정보 저장
             db.collection(failed_collection).document(exchange_id).set(failed_exchange_data)
         
-        # rate limit 방지 (원본 기준: Upbit만 2배 적용)
+        # rate limit 방지
         if exchange_id == 'upbit':
-            time.sleep(30)  # Upbit는 15초 × 2 = 30초 대기
+            time.sleep(UPBIT_EXCHANGE_DELAY)
         else:
-            time.sleep(15)  # 다른 거래소는 원본 15초 대기
+            time.sleep(OTHER_EXCHANGE_DELAY)
     
     logger.info(f"✅ 거래소 데이터 수집 완료: {len(all_exchange_data)}개 티커/페어")
     logger.info(f"✅ 성공한 거래소: {len(completed_exchanges)}개")
@@ -695,8 +903,8 @@ def collect_exchange_tickers():
             total_pages_collected = 0
             for exchange in completed_exchanges:
                 pairs_count = exchange.get('pairs_count', 0)
-                # 페이지당 평균 100개 티커로 가정하여 페이지 수 추정
-                estimated_pages = (pairs_count + 99) // 100  # 올림 계산
+                # 페이지당 평균 티커 수로 가정하여 페이지 수 추정
+                estimated_pages = (pairs_count + COINGECKO_TICKER_PER_PAGE - 1) // COINGECKO_TICKER_PER_PAGE  # 올림 계산
                 total_pages_collected += estimated_pages
             
             batch_status_ref = db.collection('status').document('batch')
@@ -739,6 +947,15 @@ def collect_exchange_tickers():
     else:
         logger.warning("⚠️ tickers 작업이 완료되지 않아 exchanges 컬렉션 생성 건너뜀")
     
+    # 거래소 API 상태 확인 (tickers 작업 완료 후)
+    logger.info("🔄 거래소 API 상태 확인 시작")
+    try:
+        ping_results = check_all_exchange_apis(base='BTC', target='USDT')
+        logger.info(f"✅ 거래소 API 상태 확인 완료: 성공 {ping_results['success_count']}개, 실패 {ping_results['error_count']}개")
+    except Exception as e:
+        logger.error(f"❌ 거래소 API 상태 확인 실패: {e}")
+        # API 상태 확인 실패해도 tickers 결과는 반환
+    
     return all_exchange_data, completed_exchanges, failed_exchanges
 
 # ----------------- coins 컬렉션에서 기존 문서 삭제 -----------------
@@ -751,7 +968,6 @@ def delete_existing_coins():
         deleted_count = 0
         batch = db.batch()
         batch_size = 0
-        max_batch_size = 500  # Firestore 배치 제한
         
         # 컬렉션의 모든 문서를 스트림으로 가져와서 삭제
         for doc in collection_ref.stream():
@@ -760,7 +976,7 @@ def delete_existing_coins():
             batch_size += 1
             
             # 배치 크기 제한에 도달하면 커밋
-            if batch_size >= max_batch_size:
+            if batch_size >= MAX_BATCH_SIZE_LARGE:
                 batch.commit()
                 logger.info(f"🔄 coins 배치 삭제 진행: {deleted_count}개 문서")
                 batch = db.batch()
@@ -793,11 +1009,11 @@ def delete_existing_coins():
             return 0
 
 # ----------------- CoinGecko 데이터 재시도 호출 -----------------
-def get_with_retry(url, params, retries=5, backoff_factor=2, initial_delay=1):
+def get_with_retry(url, params, retries=COINGECKO_RETRIES, backoff_factor=COINGECKO_BACKOFF_FACTOR, initial_delay=COINGECKO_INITIAL_DELAY):
     delay = initial_delay
     for attempt in range(retries):
         try:
-            response = requests.get(url, params=params, timeout=30)
+            response = requests.get(url, params=params, timeout=COINGECKO_RETRY_TIMEOUT)
             if response.status_code == 200:
                 return response.json()
             if attempt < retries - 1:
@@ -829,13 +1045,13 @@ def collect_coingecko_top_coins():
     params_cg = {
         "vs_currency": "usd",
         "order": "market_cap_desc",
-        "per_page": 250,
+        "per_page": COINGECKO_COIN_PER_PAGE,
         "page": 1,
         "sparkline": False
     }
 
     processed_count = 0
-    for page in range(1, 9):
+    for page in range(1, COINGECKO_COIN_MAX_PAGES + 1):
         params_cg["page"] = page
         data = get_with_retry(url_cg, params_cg)
         if not data:
@@ -874,7 +1090,7 @@ def collect_coingecko_top_coins():
                 db.collection(coins_collection).document(str(doc_id)).set(coin_data)
                 processed_count += 1
         logger.info(f"✅ Page {page} 처리 완료: {processed_count}개 코인 저장")
-        time.sleep(15)
+        time.sleep(COINGECKO_COIN_PAGE_DELAY)
     
     # 성공적으로 완료된 경우에만 batch_status 업데이트 (버전 정보 포함)
     if processed_count > 0:
@@ -978,6 +1194,13 @@ def create_exchanges_documents():
         
         logger.info(f"📊 총 {len(exchanges_data)}개 거래소 데이터 수집 완료")
         
+        # 총 tickers 개수 계산 (모든 거래소의 tickers 합산)
+        total_tickers_migrated = 0
+        for exchange_data in exchanges_data.values():
+            total_tickers_migrated += len(exchange_data.get('tickers', {}))
+        
+        logger.info(f"📊 총 {total_tickers_migrated}개 tickers가 exchanges 컬렉션으로 이관 예정")
+        
         # 각 거래소별로 문서 생성 (1MB 제한 고려)
         created_documents = 0
         processed_exchanges = 0
@@ -990,7 +1213,7 @@ def create_exchanges_documents():
             logger.info(f"🔄 {exchange_id} 처리 중: {ticker_count}개 티커")
             
             # 티커를 청크로 분할 (1MB 제한 고려)
-            max_tickers_per_doc = 800  # 기본값
+            max_tickers_per_doc = MAX_TICKERS_PER_DOC
             ticker_items = list(tickers.items())
             
             doc_number = 1
@@ -1010,10 +1233,10 @@ def create_exchanges_documents():
                 }
                 
                 # 크기가 너무 크면 청크 크기 줄이기
-                while len(str(test_doc)) > 900000:  # 900KB로 여유있게
+                while len(str(test_doc)) > MAX_DOC_SIZE_BYTES:
                     max_tickers_per_doc = max_tickers_per_doc // 2
-                    if max_tickers_per_doc < 100:
-                        max_tickers_per_doc = 100
+                    if max_tickers_per_doc < MIN_TICKERS_PER_DOC:
+                        max_tickers_per_doc = MIN_TICKERS_PER_DOC
                         break
                     
                     chunk_end = min(chunk_start + max_tickers_per_doc, len(ticker_items))
@@ -1056,10 +1279,11 @@ def create_exchanges_documents():
                     "exchanges_version": kst.strftime("%Y%m%d"),  # 성공한 경우에만 버전 업데이트
                     "processed_exchanges_count": processed_exchanges,
                     "created_documents_count": created_documents,
+                    "total_tickers_migrated": total_tickers_migrated,  # exchanges로 이관된 총 tickers 개수
                     "last_updated": kst.isoformat()
                 }, merge=True)
                 logger.info(f"✅ batch_status exchanges 업데이트: {kst.strftime('%Y%m%d')} (버전 정보 포함)")
-                logger.info(f"📊 변환 통계 - 처리: {processed_exchanges}개 거래소, 생성: {created_documents}개 문서")
+                logger.info(f"📊 변환 통계 - 처리: {processed_exchanges}개 거래소, 생성: {created_documents}개 문서, 이관: {total_tickers_migrated}개 tickers")
                 
             except Exception as e:
                 logger.error(f"❌ batch_status 업데이트 실패: {e}")
@@ -1091,7 +1315,6 @@ def delete_all_exchanges_documents():
         deleted_count = 0
         batch = db.batch()
         batch_size = 0
-        max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
         
         # 모든 문서를 스트림으로 가져와서 삭제
         for doc in collection_ref.stream():
@@ -1100,7 +1323,7 @@ def delete_all_exchanges_documents():
             batch_size += 1
             
             # 배치 크기 제한에 도달하면 커밋
-            if batch_size >= max_batch_size:
+            if batch_size >= MAX_BATCH_SIZE_LARGE:
                 batch.commit()
                 logger.info(f"🔄 [임시] exchanges 모든 문서 배치 삭제 진행: {deleted_count}개")
                 batch = db.batch()
@@ -1147,10 +1370,10 @@ def delete_old_exchanges_documents():
             logger.warning("⚠️ exchanges_version이 없어 삭제 작업을 건너뜁니다")
             return 0
         
-        # exchanges_version으로부터 2일 전 날짜 계산
+        # exchanges_version으로부터 보관 기간 이전 날짜 계산
         try:
             version_date = datetime.strptime(exchanges_version, '%Y%m%d')
-            cutoff_date = version_date - timedelta(days=2)  # 2일 전
+            cutoff_date = version_date - timedelta(days=EXCHANGES_RETENTION_DAYS)
             cutoff_str = cutoff_date.strftime('%Y%m%d')
         except ValueError:
             logger.error(f"❌ exchanges_version 형식 오류: {exchanges_version}")
@@ -1162,7 +1385,6 @@ def delete_old_exchanges_documents():
         deleted_count = 0
         batch = db.batch()
         batch_size = 0
-        max_batch_size = 250  # Firestore 배치 제한 (안정성과 속도 균형)
         
         for doc in collection_ref.stream():
             doc_data = doc.to_dict()
@@ -1175,7 +1397,7 @@ def delete_old_exchanges_documents():
                 batch_size += 1
                 
                 # 배치 크기 제한에 도달하면 커밋
-                if batch_size >= max_batch_size:
+                if batch_size >= MAX_BATCH_SIZE:
                     batch.commit()
                     logger.info(f"🔄 exchanges 이전 버전 문서 배치 삭제 진행: {deleted_count}개")
                     batch = db.batch()
