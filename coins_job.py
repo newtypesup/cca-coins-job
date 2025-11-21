@@ -41,12 +41,12 @@ failed_collection = f"failed_exchanges_{today_str}"
 completed_collection = f"completed_exchanges_{today_str}"
 
 # ----------------- 상수 정의 (반복 사용 값 통일) -----------------
-# 선별된 20개 거래소 목록 (순서 중요)
+# 선별된 19개 거래소 목록 (순서 중요, huobi 제외, bitfinex 추가)
 SELECTED_EXCHANGE_IDS = [
     'upbit', 'bithumb', 'binance', 'bybit_spot', 'okex',
-    'kucoin', 'huobi', 'gate', 'bitget', 'mxc',
+    'kucoin', 'gate', 'bitget', 'mxc',
     'kraken', 'crypto_com', 'gdax', 'bingx', 'bitstamp',
-    'gemini', 'bitmart', 'digifinex', 'poloniex', 'lbank'
+    'gemini', 'bitmart', 'digifinex', 'poloniex', 'lbank', 'bitfinex'
 ]
 
 # Firestore 배치 처리 상수
@@ -360,7 +360,13 @@ def check_exchange_api_status(exchange_id: str, base: str = 'BTC', target: str =
     
     try:
         start_time = time.time()
-        response = requests.get(url, timeout=API_TIMEOUT, headers={'User-Agent': 'CCA-Job/1.0'})
+        # 일반적인 User-Agent와 Accept 헤더 설정
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/91.0.4472.124 Safari/537.36',
+            'Accept': 'application/json',
+            'Accept-Language': 'en-US,en;q=0.9'
+        }
+        response = requests.get(url, timeout=API_TIMEOUT, headers=headers)
         response_time = (time.time() - start_time) * 1000  # 밀리초
         
         # 응답 상태 확인
@@ -406,6 +412,18 @@ def check_exchange_api_status(exchange_id: str, base: str = 'BTC', target: str =
                     'status_code': response.status_code,
                     'timestamp': kst.isoformat()
                 }
+        elif response.status_code == 403:
+            # 403 Forbidden: Rate limit 또는 접근 제한
+            error_msg = f'HTTP 403 (Forbidden - Rate limit or access restriction)'
+            return {
+                'exchange_id': exchange_id,
+                'status': 'error',
+                'error': error_msg,
+                'url': url,
+                'response_time_ms': round(response_time, 2),
+                'status_code': response.status_code,
+                'timestamp': kst.isoformat()
+            }
         else:
             return {
                 'exchange_id': exchange_id,
@@ -470,7 +488,12 @@ def check_all_exchange_apis(base: str = 'BTC', target: str = 'USDT') -> Dict:
             logger.info(f"✅ {exchange_id}: 성공 ({result['response_time_ms']}ms)")
         else:
             error_count += 1
-            logger.warning(f"❌ {exchange_id}: 실패 - {result.get('error', 'Unknown error')}")
+            error_msg = result.get('error', 'Unknown error')
+            # 403 에러는 경고로 처리 (치명적이지 않음)
+            if result.get('status_code') == 403:
+                logger.warning(f"⚠️ {exchange_id}: HTTP 403 (접근 제한 또는 Rate Limit) - {error_msg}")
+            else:
+                logger.warning(f"❌ {exchange_id}: 실패 - {error_msg}")
         
         # API Rate Limit 방지를 위한 짧은 대기
         time.sleep(PING_DELAY)
@@ -1174,7 +1197,7 @@ def create_exchanges_documents():
                     'trade_url': doc_data.get('trade_url', ''),
                     'keywords': doc_data.get('keywords', [])
                 }
-                
+
                 # 한국어 키워드: tickers에 없으면 exchanges 단계에서 생성 (upbit/bithumb + KRW만)
                 kr_keywords_existing = doc_data.get('kr_keywords') or []
                 if kr_keywords_existing:
@@ -1432,7 +1455,6 @@ def delete_old_exchanges_documents():
         except Exception as fallback_error:
             logger.error(f"❌ exchanges 폴백 삭제도 실패: {fallback_error}")
             return 0
-
 
 # ----------------- 타임아웃 처리 함수 -----------------
 def handle_timeout_or_error(run_mode, error=None):

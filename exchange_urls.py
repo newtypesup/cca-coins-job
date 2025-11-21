@@ -26,7 +26,6 @@ def get_exchange_api_url(exchange_id: str, base: str, target: str) -> Optional[s
         'mxc': f'https://api.mexc.com/api/v3/klines?symbol={base_upper}{target_upper}&interval=1m&limit=10',
         'gdax': f'https://api.exchange.coinbase.com/products/{base_upper}-{target_upper}/candles?granularity=60',
         'crypto_com': f'https://api.crypto.com/v2/public/get-candlestick?instrument_name={base_upper}_{target_upper}&timeframe=1m&limit=10',
-        'huobi': f'https://api.huobi.com/market/history/kline?symbol={base_lower}{target_lower}&period=1min&size=10',
         'bingx': f'https://open-api.bingx.com/openApi/spot/v1/market/kline?symbol={base_upper}-{target_upper}&interval=1m&limit=10',
         'bitmart': f'https://api-cloud.bitmart.com/spot/quotation/v3/lite-klines?symbol={base_upper}_{target_upper}&step=1&limit=10',
         'bitget': f'https://api.bitget.com/api/v2/spot/market/candles?symbol={base_upper}{target_upper}&granularity=1min&limit=10',
