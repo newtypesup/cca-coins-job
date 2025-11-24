@@ -41,12 +41,12 @@ failed_collection = f"failed_exchanges_{today_str}"
 completed_collection = f"completed_exchanges_{today_str}"
 
 # ----------------- 상수 정의 (반복 사용 값 통일) -----------------
-# 선별된 19개 거래소 목록 (순서 중요, huobi 제외, bitfinex 추가)
+# 선별된 19개 거래소 목록 (순서 중요, huobi 제외, bitfinex 제외)
 SELECTED_EXCHANGE_IDS = [
     'upbit', 'bithumb', 'binance', 'bybit_spot', 'okex',
     'kucoin', 'gate', 'bitget', 'mxc',
     'kraken', 'crypto_com', 'gdax', 'bingx', 'bitstamp',
-    'gemini', 'bitmart', 'digifinex', 'poloniex', 'lbank', 'bitfinex'
+    'gemini', 'bitmart', 'digifinex', 'poloniex', 'lbank'
 ]
 
 # Firestore 배치 처리 상수
@@ -105,36 +105,50 @@ FALLBACK_LIMIT = 100  # 폴백 시 문서 제한 개수
 def delete_old_collections(prefix):
     # completed_exchanges_ 컬렉션은 3일 전부터 삭제, failed_exchanges_는 7일 전부터 삭제
     if prefix == "completed_exchanges_":
-        cutoff_date = kst - timedelta(days=COMPLETED_EXCHANGES_RETENTION_DAYS)
+        retention_days = COMPLETED_EXCHANGES_RETENTION_DAYS
     elif prefix == "failed_exchanges_":
-        cutoff_date = kst - timedelta(days=FAILED_EXCHANGES_RETENTION_DAYS)
+        retention_days = FAILED_EXCHANGES_RETENTION_DAYS
     else:
-        cutoff_date = kst - timedelta(days=COMPLETED_EXCHANGES_RETENTION_DAYS)
+        retention_days = COMPLETED_EXCHANGES_RETENTION_DAYS
+    
+    cutoff_date = kst - timedelta(days=retention_days)
     cutoff_str = cutoff_date.strftime("%Y%m%d")
-    logger.info(f"🗑️ 오래된 컬렉션 정리 시작 (prefix: {prefix}, cutoff: {cutoff_str})")
+    logger.info(f"🗑️ 오래된 컬렉션 정리 시작 (prefix: {prefix}, retention: {retention_days}일, cutoff: {cutoff_str})")
     
-    collections = db.collections()
     deleted_count = 0
+    total_docs_deleted = 0
     
-    for col in collections:
-        col_id = col.id
-        if col_id.startswith(prefix):
+    try:
+        # Firestore에서 컬렉션 목록 가져오기
+        collections = db.collections()
+        
+        for col in collections:
+            col_id = col.id
+            
+            # prefix로 시작하는 컬렉션만 처리
+            if not col_id.startswith(prefix):
+                continue
+            
             # tickers, coins 컬렉션은 삭제하지 않음
             if col_id in ['tickers', 'coins']:
                 continue
                 
             # 날짜 부분 추출 (예: failed_exchanges_20250904 -> 20250904)
-            date_part = col_id.split("_")[-1]
+            # prefix 뒤의 날짜 부분만 추출
+            date_part = col_id[len(prefix):]
             
             # 날짜 형식 검증 (8자리 숫자)
             if len(date_part) == 8 and date_part.isdigit():
                 if date_part <= cutoff_str:  # cutoff 날짜보다 이전만 삭제
                     try:
+                        logger.info(f"🔄 {col_id} 컬렉션 삭제 시작 (날짜: {date_part})")
+                        
                         # 배치 삭제 방식으로 변경
                         doc_count = 0
                         batch = db.batch()
                         batch_size = 0
                         
+                        # 컬렉션의 모든 문서 가져오기
                         for doc in col.stream():
                             batch.delete(doc.reference)
                             doc_count += 1
@@ -151,24 +165,34 @@ def delete_old_collections(prefix):
                         if batch_size > 0:
                             batch.commit()
                         
-                        logger.info(f"🗑️ 오래된 컬렉션 삭제: {col_id} ({doc_count}개 문서)")
+                        total_docs_deleted += doc_count
+                        logger.info(f"✅ 오래된 컬렉션 삭제 완료: {col_id} ({doc_count}개 문서)")
                         deleted_count += 1
+                        
                     except Exception as e:
                         logger.error(f"❌ 컬렉션 삭제 실패: {col_id} - {e}")
                         # 개별 문서 삭제로 폴백 시도
                         try:
                             logger.info(f"🔄 개별 문서 삭제로 폴백 시도: {col_id}")
-                            docs = col.limit(FALLBACK_LIMIT).stream()  # 제한된 개수로 시도
-                            for doc in docs:
+                            doc_count = 0
+                            for doc in col.limit(FALLBACK_LIMIT).stream():
                                 doc.reference.delete()
-                            logger.info(f"✅ 폴백 삭제 성공: {col_id}")
+                                doc_count += 1
+                            logger.info(f"✅ 폴백 삭제 성공: {col_id} ({doc_count}개 문서)")
+                            total_docs_deleted += doc_count
                             deleted_count += 1
                         except Exception as fallback_error:
                             logger.error(f"❌ 폴백 삭제도 실패: {col_id} - {fallback_error}")
+                else:
+                    logger.debug(f"⏭️ {col_id} 컬렉션은 보관 기간 내 ({date_part} > {cutoff_str})")
             else:
-                logger.warning(f"⚠️ 잘못된 날짜 형식: {col_id}")
-    
-    logger.info(f"✅ 오래된 컬렉션 정리 완료: {deleted_count}개 삭제")
+                logger.warning(f"⚠️ 잘못된 날짜 형식: {col_id} (날짜 부분: {date_part})")
+        
+        logger.info(f"✅ 오래된 컬렉션 정리 완료: {deleted_count}개 컬렉션, {total_docs_deleted}개 문서 삭제")
+        
+    except Exception as e:
+        logger.error(f"❌ 컬렉션 목록 조회 실패: {e}")
+        logger.info(f"✅ 처리 완료: {deleted_count}개 컬렉션, {total_docs_deleted}개 문서 삭제")
 
 # ----------------- tickers, coins 컬렉션에서 오래된 문서 삭제 -----------------
 def delete_old_documents_from_collections():
@@ -1539,6 +1563,7 @@ if __name__ == "__main__":
             
             # cleanup 작업 실행
             delete_old_collections("completed_exchanges_")
+            delete_old_collections("failed_exchanges_")
             delete_old_documents_from_collections()
             deleted_exchanges_count = delete_old_exchanges_documents()
             
