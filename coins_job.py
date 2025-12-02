@@ -21,15 +21,32 @@ if not service_account_json:
     # Cloud Run Jobs에서 시크릿 파일 경로로 시도
     secret_file = '/secrets/SERVICE_ACCOUNT_KEY'
     if os.path.exists(secret_file):
-        with open(secret_file, 'r') as f:
-            service_account_json = f.read()
+        try:
+            with open(secret_file, 'r', encoding='utf-8') as f:
+                service_account_json = f.read()
+            logger.info("✅ Secret Manager에서 서비스 계정 키 로드 성공")
+        except Exception as e:
+            logger.error(f"❌ Secret Manager 파일 읽기 실패: {e}")
+            raise ValueError(f"Secret Manager 파일 읽기 실패: {e}")
+    else:
+        logger.warning(f"⚠️ Secret Manager 파일이 존재하지 않음: {secret_file}")
     
 if service_account_json:
-    cred = credentials.Certificate(json.loads(service_account_json))
-    firebase_admin.initialize_app(cred)
-    db = firestore.client()
+    try:
+        cred = credentials.Certificate(json.loads(service_account_json))
+        firebase_admin.initialize_app(cred)
+        db = firestore.client()
+        logger.info("✅ Firebase Admin 초기화 성공")
+    except json.JSONDecodeError as e:
+        logger.error(f"❌ 서비스 계정 JSON 파싱 실패: {e}")
+        raise ValueError(f"서비스 계정 JSON 파싱 실패: {e}")
+    except Exception as e:
+        logger.error(f"❌ Firebase Admin 초기화 실패: {e}")
+        raise ValueError(f"Firebase Admin 초기화 실패: {e}")
 else:
-    raise ValueError("Firebase 서비스 계정 키를 찾을 수 없습니다. FIREBASE_SERVICE_ACCOUNT_JSON 환경변수 또는 /secrets/SERVICE_ACCOUNT_KEY 파일을 확인해주세요.")
+    error_msg = "Firebase 서비스 계정 키를 찾을 수 없습니다. FIREBASE_SERVICE_ACCOUNT_JSON 환경변수 또는 /secrets/SERVICE_ACCOUNT_KEY 파일을 확인해주세요."
+    logger.error(f"❌ {error_msg}")
+    raise ValueError(error_msg)
 
 # ----------------- CoinGecko API 설정 -----------------
 # CoinGecko API를 사용하여 상위 20개 거래소 처리   
@@ -39,6 +56,7 @@ tickers_collection = "tickers"  # 날짜 제거, 단일 컬렉션 사용
 coins_collection = "coins"      # 날짜 제거, 단일 컬렉션 사용
 failed_collection = f"failed_exchanges_{today_str}"
 completed_collection = f"completed_exchanges_{today_str}"
+failed_pings_collection = f"failed_pings_{today_str}"
 
 # ----------------- 상수 정의 (반복 사용 값 통일) -----------------
 # 선별된 19개 거래소 목록 (순서 중요, huobi 제외, bitfinex 제외)
@@ -103,10 +121,10 @@ FALLBACK_LIMIT = 100  # 폴백 시 문서 제한 개수
 
 # ----------------- 이전 컬렉션 삭제 -----------------
 def delete_old_collections(prefix):
-    # completed_exchanges_ 컬렉션은 3일 전부터 삭제, failed_exchanges_는 7일 전부터 삭제
+    # completed_exchanges_ 컬렉션은 3일 전부터 삭제, failed_exchanges_와 failed_pings_는 7일 전부터 삭제
     if prefix == "completed_exchanges_":
         retention_days = COMPLETED_EXCHANGES_RETENTION_DAYS
-    elif prefix == "failed_exchanges_":
+    elif prefix == "failed_exchanges_" or prefix == "failed_pings_":
         retention_days = FAILED_EXCHANGES_RETENTION_DAYS
     else:
         retention_days = COMPLETED_EXCHANGES_RETENTION_DAYS
@@ -124,7 +142,7 @@ def delete_old_collections(prefix):
         
         for col in collections:
             col_id = col.id
-            
+                
             # prefix로 시작하는 컬렉션만 처리
             if not col_id.startswith(prefix):
                 continue
@@ -187,7 +205,7 @@ def delete_old_collections(prefix):
                     logger.debug(f"⏭️ {col_id} 컬렉션은 보관 기간 내 ({date_part} > {cutoff_str})")
             else:
                 logger.warning(f"⚠️ 잘못된 날짜 형식: {col_id} (날짜 부분: {date_part})")
-        
+    
         logger.info(f"✅ 오래된 컬렉션 정리 완료: {deleted_count}개 컬렉션, {total_docs_deleted}개 문서 삭제")
         
     except Exception as e:
@@ -492,10 +510,10 @@ def check_exchange_api_status(exchange_id: str, base: str = 'BTC', target: str =
 
 # ----------------- 거래소 API 상태 일괄 확인 및 저장 -----------------
 def check_all_exchange_apis(base: str = 'BTC', target: str = 'USDT') -> Dict:
-    """모든 거래소 API 상태 확인 및 status/pings 문서에 저장"""
+    """모든 거래소 API 상태 확인 및 실패한 경우만 failed_pings 컬렉션에 저장"""
     logger.info(f"🔄 거래소 API 상태 확인 시작 (base={base}, target={target})")
     
-    # 20개 거래소 목록 (상수 사용)
+    # 19개 거래소 목록 (상수 사용)
     exchange_ids = SELECTED_EXCHANGE_IDS
     
     ping_results = {}
@@ -504,7 +522,11 @@ def check_all_exchange_apis(base: str = 'BTC', target: str = 'USDT') -> Dict:
     
     for exchange_id in exchange_ids:
         logger.info(f"📡 {exchange_id} API 상태 확인 중...")
-        result = check_exchange_api_status(exchange_id, base, target)
+        # bithumb과 upbit만 BTC-KRW로, 나머지는 기본값 사용
+        if exchange_id in ['bithumb', 'upbit']:
+            result = check_exchange_api_status(exchange_id, 'BTC', 'KRW')
+        else:
+            result = check_exchange_api_status(exchange_id, base, target)
         ping_results[exchange_id] = result
         
         if result['status'] == 'success':
@@ -522,25 +544,34 @@ def check_all_exchange_apis(base: str = 'BTC', target: str = 'USDT') -> Dict:
         # API Rate Limit 방지를 위한 짧은 대기
         time.sleep(PING_DELAY)
     
-    # status/pings 문서에 저장
-    try:
-        pings_ref = db.collection('status').document('pings')
-        pings_data = {
-            'timestamp': kst.isoformat(),
-            'date': kst.strftime("%Y%m%d"),
-            'base': base,
-            'target': target,
-            'total_exchanges': len(exchange_ids),
-            'success_count': success_count,
-            'error_count': error_count,
-            'results': ping_results
-        }
-        
-        pings_ref.set(pings_data, merge=True)
-        logger.info(f"✅ status/pings 문서 업데이트 완료: 성공 {success_count}개, 실패 {error_count}개")
-        
-    except Exception as e:
-        logger.error(f"❌ status/pings 문서 저장 실패: {e}")
+    # failed_pings 컬렉션에 실패한 거래소만 저장
+    if error_count > 0:
+        try:
+            failed_pings_count = 0
+            for exchange_id, result in ping_results.items():
+                if result['status'] != 'success':
+                    # 실패한 거래소 정보 저장
+                    failed_ping_data = {
+                        'exchange_id': exchange_id,
+                        'status': result['status'],
+                        'error': result.get('error', 'Unknown error'),
+                        'url': result.get('url'),
+                        'response_time_ms': result.get('response_time_ms'),
+                        'status_code': result.get('status_code'),
+                        'timestamp': result.get('timestamp', kst.isoformat()),
+                        'date': kst.strftime("%Y%m%d"),
+                        'base': base,
+                        'target': target
+                    }
+                    
+                    # failed_pings 컬렉션에 저장
+                    db.collection(failed_pings_collection).document(exchange_id).set(failed_ping_data)
+                    failed_pings_count += 1
+            
+            logger.info(f"✅ failed_pings 컬렉션에 {failed_pings_count}개 실패 거래소 저장 완료")
+            
+        except Exception as e:
+            logger.error(f"❌ failed_pings 컬렉션 저장 실패: {e}")
     
     return {
         'success_count': success_count,
@@ -1564,6 +1595,7 @@ if __name__ == "__main__":
             # cleanup 작업 실행
             delete_old_collections("completed_exchanges_")
             delete_old_collections("failed_exchanges_")
+            delete_old_collections("failed_pings_")
             delete_old_documents_from_collections()
             deleted_exchanges_count = delete_old_exchanges_documents()
             
