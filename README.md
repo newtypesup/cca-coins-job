@@ -81,3 +81,10 @@ Firebase 서비스 계정 인증에 다음 환경변수를 사용합니다.
 거래소 티커 및 코인 데이터의 수집 출처는 CoinGecko API입니다.
 
 수집된 데이터는 Firebase Firestore에 저장되며, 작업 상태와 데이터 버전을 별도로 관리합니다.
+
+<img width="756" height="1509" alt="COALA1" src="https://github.com/user-attachments/assets/6d769c87-e5d3-46a4-b5fd-ba1bcb465939" />
+
+<img width="756" height="1506" alt="COALA3" src="https://github.com/user-attachments/assets/a8e89411-48e8-4163-b7fd-851a71c54f05" />
+
+
+
